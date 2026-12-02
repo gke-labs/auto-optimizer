@@ -13,6 +13,11 @@
 // limitations under the License.
 
 // Package goals finds, parses, and validates goal definitions from Markdown files.
+//
+// A goal defines an optimization target for a repository. Users specify goals inside
+// the .goals/ directory as Markdown files with optional YAML front matter.
+// This package extracts goals, parses their constraints, and produces structured definitions
+// that the scheduler and orchestrator use to optimize the repository code.
 package goals
 
 import (
@@ -30,26 +35,35 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Kind identifies whether a goal is a metric goal or a judged goal.
+// Kind identifies whether a goal uses automated performance metrics or manual judgement.
 type Kind string
 
 const (
-	// KindMetric indicates a goal with a metric command that is re-measured.
+	// KindMetric indicates that a goal uses a metric command to measure performance.
 	KindMetric Kind = "metric"
-	// KindJudged indicates a goal evaluated by maintainer judgement without a metric command.
+	// KindJudged indicates that a goal relies on manual maintainer judgement instead of a metric command.
 	KindJudged Kind = "judged"
 )
 
 // Goal represents a parsed and validated goal definition.
+// The orchestrator uses these properties to manage and run optimization tasks.
 type Goal struct {
-	Name     string   `json:"name"`
-	Body     string   `json:"body"`
-	Hash     string   `json:"hash"`
-	Metric   *Metric  `json:"metric,omitempty"`
-	Verify   string   `json:"verify,omitempty"`
-	Budget   *Budget  `json:"budget,omitempty"`
-	Schedule string   `json:"schedule,omitempty"`
-	Agents   []string `json:"agents,omitempty"`
+	// Name is the unique identifier of the goal, which corresponds to the Markdown file name without its .md suffix.
+	Name string `json:"name"`
+	// Body is the Markdown content of the goal description, excluding the front matter.
+	Body string `json:"body"`
+	// Hash is the hex-encoded SHA-256 hash of the entire Markdown file.
+	Hash string `json:"hash"`
+	// Metric optionally defines the metric benchmark measurement parameters for a metric goal.
+	Metric *Metric `json:"metric,omitempty"`
+	// Verify optionally specifies a command to verify code correctness before and after optimization.
+	Verify string `json:"verify,omitempty"`
+	// Budget optionally defines resource and time limits for running this goal.
+	Budget *Budget `json:"budget,omitempty"`
+	// Schedule defines when the goal is scheduled for evaluation (e.g., "on-change", "manual", "daily", "weekly").
+	Schedule string `json:"schedule,omitempty"`
+	// Agents lists the preferred AI agents authorized or requested to work on this goal.
+	Agents []string `json:"agents,omitempty"`
 }
 
 // Kind returns KindMetric if the goal has a Metric section, or KindJudged otherwise.
@@ -62,18 +76,26 @@ func (g *Goal) Kind() Kind {
 
 // Metric defines benchmark measurement parameters for a metric goal.
 type Metric struct {
-	Command        string `json:"command"`
-	Direction      string `json:"direction"`
-	Unit           string `json:"unit,omitempty"`
+	// Command is the shell command used to measure the target performance metric.
+	Command string `json:"command"`
+	// Direction specifies whether a "higher" or "lower" value of the metric represents an improvement.
+	Direction string `json:"direction"`
+	// Unit is the physical unit of the measurement, such as "ms" or "bytes/op".
+	Unit string `json:"unit,omitempty"`
+	// MinImprovement is the minimum required relative or absolute improvement to consider the run successful.
 	MinImprovement string `json:"minImprovement,omitempty"`
-	Runs           int    `json:"runs,omitempty"`
-	Timeout        string `json:"timeout,omitempty"`
+	// Runs is the number of times the command should run to compute a stable average.
+	Runs int `json:"runs,omitempty"`
+	// Timeout is the maximum duration allowed for each individual benchmark run.
+	Timeout string `json:"timeout,omitempty"`
 }
 
 // Budget defines resource and time limits for a goal run.
 type Budget struct {
-	MaxDuration string  `json:"maxDuration,omitempty"`
-	MaxCostUSD  float64 `json:"maxCostUSD,omitempty"`
+	// MaxDuration is the maximum duration the entire goal run is allowed to execute.
+	MaxDuration string `json:"maxDuration,omitempty"`
+	// MaxCostUSD is the maximum total monetary cost in US Dollars allowed for the run's language model API calls.
+	MaxCostUSD float64 `json:"maxCostUSD,omitempty"`
 }
 
 type rawGoal struct {
@@ -98,9 +120,10 @@ type rawBudget struct {
 	MaxCostUSD  *float64 `json:"maxCostUSD"`
 }
 
-// Parse takes the goal name (the file name without .md) and file contents,
-// parses optional YAML front matter, computes SHA-256 content hash, validates all fields,
-// and returns the Goal.
+// Parse parses raw Markdown content and returns a validated Goal.
+// The name argument specifies the unique goal identifier, which corresponds to the Markdown file name without its suffix.
+// Parse computes a SHA-256 hash of the input content, extracts optional YAML front matter,
+// validates all fields, and populates the resulting Goal structure.
 func Parse(name string, data []byte) (*Goal, error) {
 	if !isSafeGoalName(name) {
 		return nil, fmt.Errorf("goals: invalid goal name %q: must be safe in a branch name (lower-case letters, digits, '-', '_', '.')", name)
@@ -189,8 +212,9 @@ func Parse(name string, data []byte) (*Goal, error) {
 	return g, nil
 }
 
-// LoadDir reads every *.md file in a directory and returns goals sorted by name.
-// Non-Markdown files and directories are ignored.
+// LoadDir reads all Markdown goal definition files in the specified directory and returns sorted Goal instances.
+// It searches the directory for files ending in ".md", parses each file, and returns a list of Goal structures sorted alphabetically by name.
+// LoadDir ignores directories and files that do not have the ".md" suffix.
 func LoadDir(fsys fs.FS, dir string) ([]*Goal, error) {
 	if dir == "" {
 		dir = "."
