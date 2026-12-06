@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package scoped provides access to contextual dependencies such as loggers.
+// The scoped package manages contextual dependencies like loggers within Go context objects.
+// It allows components to retrieve loggers throughout the call stack without passing explicit logger parameters.
+// This keeps function signatures clean and ensures consistent structured logging.
 package scoped
 
 import (
@@ -22,12 +24,16 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// Log returns the logger carried by ctx, or the default klog logger when ctx carries none.
+// Log retrieves the structured logger from the provided context.
+// The function returns the default klog logger if the context does not carry a logger.
+// This prevents nil pointer dereferences when logging.
 func Log(ctx context.Context) logr.Logger {
 	return klog.FromContext(ctx)
 }
 
-// WithLog returns a copy of ctx carrying log.
+// WithLog attaches the specified logger to a context.
+// The function returns a new child context that carries the logger.
+// This propagates the logger to down-stream operations.
 func WithLog(ctx context.Context, log logr.Logger) context.Context {
 	return klog.NewContext(ctx, log)
 }
