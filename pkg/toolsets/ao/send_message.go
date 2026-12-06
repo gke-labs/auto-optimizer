@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -27,24 +26,26 @@ import (
 
 var _ tools.Tool = &SendMessageTool{}
 
-// MessageSender is the callback invoked to send a message to another session.
+// MessageSender delivers a text message to another session in the same run.
 type MessageSender func(ctx context.Context, recipient, message string) error
 
-// SendMessageTool is a control-plane tool that sends a text message to another
-// session in the same run.
+// SendMessageTool sends a text message to another session in the same run.
 type SendMessageTool struct {
 	sender MessageSender
 
+	// Recipient is the name of the target session.
 	Recipient string `json:"recipient"`
-	Message   string `json:"message"`
+	// Message is the text body to deliver to the target session.
+	Message string `json:"message"`
 }
 
-// NewSendMessageTool returns a new SendMessageTool instance.
+// NewSendMessageTool returns a SendMessageTool that delivers messages through
+// sender.
 func NewSendMessageTool(sender MessageSender) *SendMessageTool {
 	return &SendMessageTool{sender: sender}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the send_message tool.
 func (t *SendMessageTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -70,7 +71,9 @@ func (t *SendMessageTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run validates Recipient and Message and calls the configured MessageSender.
+// It returns an error when the session belongs to no run or either field is
+// blank.
 func (t *SendMessageTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	if t.sender == nil {
 		return llm.Message{}, errors.New("cannot call send_message: session belongs to no run")

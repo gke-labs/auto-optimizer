@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -27,25 +26,28 @@ import (
 
 var _ tools.Tool = &StartSessionTool{}
 
-// StartSessionStarter is the callback invoked to create and start a child session.
+// StartSessionStarter creates and starts a child session for a task and returns
+// its name.
 type StartSessionStarter func(ctx context.Context, task string) (string, error)
 
-// StartSessionTool is a control-plane tool that starts a child session in the
-// same run to work on a task in the background.
+// StartSessionTool starts a child session in the same run to work on a task in
+// the background.
 type StartSessionTool struct {
 	starter StartSessionStarter
 
+	// Task describes the work for the child session to perform.
 	Task string `json:"task"`
 }
 
-// NewStartSessionTool returns a new StartSessionTool instance.
+// NewStartSessionTool returns a StartSessionTool that launches child sessions
+// through starter.
 func NewStartSessionTool(starter StartSessionStarter) *StartSessionTool {
 	return &StartSessionTool{
 		starter: starter,
 	}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the start_session tool.
 func (t *StartSessionTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -70,7 +72,8 @@ func (t *StartSessionTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run validates Task and calls the configured StartSessionStarter. It returns
+// the new child session's name without waiting for that session to finish.
 func (t *StartSessionTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	if t.starter == nil {
 		return llm.Message{}, errors.New("cannot call start_session: session belongs to no run")

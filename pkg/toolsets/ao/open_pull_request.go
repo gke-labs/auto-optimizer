@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -28,31 +27,39 @@ import (
 
 var _ tools.Tool = &OpenPullRequestTool{}
 
-// OpenPullRequestExpectation holds the expected repository URL and branch for a run.
+// OpenPullRequestExpectation specifies the expected repository URL and branch
+// for a run's pull request.
 type OpenPullRequestExpectation struct {
+	// Repository is the expected remote repository URL.
 	Repository string
-	Branch     string
+	// Branch is the expected git branch name.
+	Branch string
 }
 
-// OpenPullRequestTool is a run-scoped tool that records the model's request
-// to open a pull request and ends the session so the control plane can take over.
+// OpenPullRequestTool validates the model's request to open a pull request and
+// ends the session so the control plane can push commits and create it.
 type OpenPullRequestTool struct {
 	expected OpenPullRequestExpectation
 
+	// Repository is the target repository URL. Run defaults it when empty.
 	Repository string `json:"repository,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	Title      string `json:"title"`
-	Body       string `json:"body"`
+	// Branch is the target git branch name. Run defaults it when empty.
+	Branch string `json:"branch,omitempty"`
+	// Title is the pull request title.
+	Title string `json:"title"`
+	// Body is the pull request description.
+	Body string `json:"body"`
 }
 
-// NewOpenPullRequestTool returns a new OpenPullRequestTool instance.
+// NewOpenPullRequestTool returns an OpenPullRequestTool that validates calls
+// against expected.
 func NewOpenPullRequestTool(expected OpenPullRequestExpectation) *OpenPullRequestTool {
 	return &OpenPullRequestTool{
 		expected: expected,
 	}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the open_pull_request tool.
 func (t *OpenPullRequestTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -89,11 +96,11 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool. It defaults omitted repository and branch values
-// to the expected values, verifies any provided values match the expected values,
-// rejects an empty title with a tool error, verifies the working tree is clean via
-// git status in the sandbox, and returns session.ErrPullRequestRequested to signal
-// the control plane to take over.
+// Run validates the pull request parameters and checks that the sandbox git
+// working tree has no uncommitted changes. It fills empty Repository and Branch
+// fields from the expected values. It rejects mismatched values or a blank
+// title. On success, Run returns session.ErrPullRequestRequested so the control
+// plane pushes commits and opens the pull request.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	if t.Repository == "" {
 		t.Repository = t.expected.Repository

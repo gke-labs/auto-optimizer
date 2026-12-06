@@ -26,38 +26,49 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// DefaultWaitTimeout is used when a wait call specifies no time or pull request condition.
+// DefaultWaitTimeout is the fallback duration when a wait call sets no time or
+// pull request condition.
 const DefaultWaitTimeout = time.Minute
 
 var _ tools.Tool = &WaitTool{}
 
-// WaitRequest describes the wakeup conditions for a wait tool invocation.
+// WaitRequest holds the parsed wakeup conditions for a wait tool call.
 type WaitRequest struct {
-	Timeout      time.Duration
-	Until        time.Time
-	Cron         string
+	// Timeout is the maximum duration to wait before waking.
+	Timeout time.Duration
+	// Until is the UTC timestamp at which to wake.
+	Until time.Time
+	// Cron is a 5-field UTC cron expression specifying the next wakeup time.
+	Cron string
+	// PullRequests lists pull request numbers to watch for updates.
 	PullRequests []int
 }
 
-// WaitFunc blocks until a wait condition is satisfied or the session deadline passes.
+// WaitFunc blocks until a wait condition triggers or the session deadline
+// passes. It returns a message describing why the session woke.
 type WaitFunc func(ctx context.Context, req WaitRequest) (string, error)
 
-// WaitTool pauses a session without spending model turns until an event or scheduled wakeup arrives.
+// WaitTool pauses a session without spending model turns until an event arrives
+// or a scheduled wakeup time occurs.
 type WaitTool struct {
 	waiter WaitFunc
 
-	Timeout      string `json:"timeout"`
-	Until        string `json:"until"`
-	Cron         string `json:"cron"`
-	PullRequests []int  `json:"pull_requests"`
+	// Timeout is a Go duration string such as "30s" or "2h".
+	Timeout string `json:"timeout"`
+	// Until is an RFC3339 timestamp string for the wakeup time.
+	Until string `json:"until"`
+	// Cron is a 5-field UTC cron schedule string such as "0 */6 * * *".
+	Cron string `json:"cron"`
+	// PullRequests lists positive pull request numbers to monitor for updates.
+	PullRequests []int `json:"pull_requests"`
 }
 
-// NewWaitTool returns a new WaitTool instance.
+// NewWaitTool returns a WaitTool that delegates waiting to waiter.
 func NewWaitTool(waiter WaitFunc) *WaitTool {
 	return &WaitTool{waiter: waiter}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the wait tool.
 func (t *WaitTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -91,7 +102,9 @@ func (t *WaitTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run parses and validates the wait arguments, clears the input fields for
+// reuse, and calls the configured WaitFunc. When the caller omits all wakeup
+// conditions, Run defaults Timeout to DefaultWaitTimeout.
 func (t *WaitTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	rawTimeout := strings.TrimSpace(t.Timeout)
 	rawUntil := strings.TrimSpace(t.Until)
@@ -170,7 +183,9 @@ func (s cronSchedule) dayMatches(t time.Time) bool {
 }
 
 // NextTime returns the earliest UTC time strictly after after that matches the
-// 5-field cron expression expr (minute, hour, day-of-month, month, day-of-week).
+// 5-field cron expression expr. The five fields specify minute, hour,
+// day-of-month, month, and day-of-week. It returns an error when expr is
+// invalid or has no matching time within eight years.
 func NextTime(expr string, after time.Time) (time.Time, error) {
 	fields := strings.Fields(expr)
 	if len(fields) != 5 {
