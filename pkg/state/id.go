@@ -30,13 +30,14 @@ const (
 
 var runIDPattern = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-[0-9a-fA-F]{4}$`)
 
-// NewRunID generates a new time-sortable run ID at current UTC time.
-// Example: "20261023T120000Z-ab12".
+// NewRunID generates a time-sortable run ID for the current UTC time, such as
+// "20261023T120000Z-ab12".
 func NewRunID() (string, error) {
 	return NewRunIDAt(time.Now().UTC())
 }
 
-// NewRunIDAt generates a new time-sortable run ID with the given timestamp.
+// NewRunIDAt generates a time-sortable run ID from t in UTC and a random
+// four-character hexadecimal suffix.
 func NewRunIDAt(t time.Time) (string, error) {
 	var suffix [2]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -45,7 +46,8 @@ func NewRunIDAt(t time.Time) (string, error) {
 	return fmt.Sprintf("%s-%s", t.UTC().Format(runIDTimeFormat), hex.EncodeToString(suffix[:])), nil
 }
 
-// ValidateRunID checks if a run ID matches the expected format.
+// ValidateRunID reports an error when id is empty or does not match the
+// YYYYMMDDTHHMMSSZ-<hex4> format.
 func ValidateRunID(id string) error {
 	if id == "" {
 		return errors.New("run id cannot be empty")
@@ -56,7 +58,7 @@ func ValidateRunID(id string) error {
 	return nil
 }
 
-// ParseRunIDTime parses the UTC timestamp from a run ID.
+// ParseRunIDTime validates id and returns its embedded UTC timestamp.
 func ParseRunIDTime(id string) (time.Time, error) {
 	if err := ValidateRunID(id); err != nil {
 		return time.Time{}, err

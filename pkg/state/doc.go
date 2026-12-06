@@ -12,22 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package state defines the filesystem records and layout under the state directory.
+// Package state defines the filesystem records and directory layout under the
+// state directory.
 //
-// Layout under the state directory:
+// # Directory layout
+//
+// Records live under the state directory at the following paths:
 //
 //	repos/<host>/<owner>/<name>/repo.json
 //	repos/<host>/<owner>/<name>/goals/<goal>/goal.json
 //	repos/<host>/<owner>/<name>/runs/<run-id>/run.json
 //	repos/<host>/<owner>/<name>/runs/<run-id>/events.jsonl
+//	repos/<host>/<owner>/<name>/runs/<run-id>/pending_messages/<session-id>.jsonl
 //
-// Single-writer concurrency model:
-// Each file under the state directory has exactly one writer:
-//   - The syncer owns repo.json and goal.json.
-//   - The run orchestrator owns run.json and events.jsonl.
+// # Single-writer model
 //
-// Write semantics:
-// JSON files are written atomically by writing to a temporary file in the same
-// directory, fsyncing, and renaming to the target path.
-// events.jsonl is append-only with one JSON object per line.
+// Exactly one component writes each file under the state directory.
+// The syncer owns repo.json and goal.json.
+// The run orchestrator owns run.json and events.jsonl.
+//
+// # Write semantics
+//
+// [FileStore] writes JSON files atomically so readers never observe partial
+// files.
+// It writes to a temporary file in the same directory, calls fsync, and renames
+// the temporary file onto the target path.
+// It appends JSONL files one JSON object per line.
 package state

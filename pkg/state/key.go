@@ -27,7 +27,8 @@ var (
 	validGoalNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
 )
 
-// ValidateRepoKey checks that all components of RepoKey are non-empty and safe for use in paths.
+// ValidateRepoKey checks that all components of key are non-empty and free of
+// path separators or relative path segments.
 func ValidateRepoKey(key RepoKey) error {
 	if key.Host == "" {
 		return errors.New("repository host cannot be empty")
@@ -55,8 +56,8 @@ func ValidateRepoKey(key RepoKey) error {
 	return nil
 }
 
-// ParseRepoKey parses a string in the host/owner/name format (the exact inverse of RepoKey.String)
-// into a RepoKey, validating all components.
+// ParseRepoKey parses a host/owner/name string produced by [RepoKey.String]
+// into a validated [RepoKey].
 func ParseRepoKey(s string) (RepoKey, error) {
 	parts := strings.Split(s, "/")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
@@ -73,7 +74,8 @@ func ParseRepoKey(s string) (RepoKey, error) {
 	return key, nil
 }
 
-// ValidateGoalName checks that the goal name is non-empty and safe in branch names and paths.
+// ValidateGoalName checks that name is non-empty and safe for git branch names
+// and filesystem paths.
 func ValidateGoalName(name string) error {
 	if name == "" {
 		return errors.New("goal name cannot be empty")
@@ -87,8 +89,9 @@ func ValidateGoalName(name string) error {
 	return nil
 }
 
-// ParseRepoURL parses a raw git or HTTP URL into a RepoKey.
-// It maps both remote URLs (e.g. github.com/gke-labs/x) and local paths safely.
+// ParseRepoURL parses a git URL, HTTP URL, host/owner/name shorthand, or local
+// filesystem path into a validated [RepoKey].
+// Local paths map to host "local".
 func ParseRepoURL(rawURL string) (RepoKey, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {

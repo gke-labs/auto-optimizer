@@ -30,7 +30,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
-// ErrNotFound is returned (wrapped) when a requested repository, goal, or run record does not exist.
+// ErrNotFound reports that a requested repository, goal, or run record does not exist.
 var ErrNotFound = errors.New("not found")
 
 // Test hooks for simulating failures during atomic writes in tests.
@@ -84,14 +84,14 @@ type Store interface {
 	ClearPendingMessages(ctx context.Context, key RepoKey, runID string, sessionID string) error
 }
 
-// FileStore is the disk-backed implementation of Store.
+// FileStore implements [Store] using files under a root state directory.
 type FileStore struct {
 	rootDir string
 }
 
 var _ Store = &FileStore{}
 
-// NewFileStore creates a new FileStore rooted at rootDir.
+// NewFileStore creates a [FileStore] rooted at rootDir.
 func NewFileStore(rootDir string) *FileStore {
 	return &FileStore{rootDir: rootDir}
 }
@@ -497,10 +497,10 @@ func appendJSONL[T any](filePath string, records ...T) error {
 	return nil
 }
 
-// AppendEvent appends one or more events to events.jsonl.
-// Each append writes a leading newline followed by newline-delimited JSON records.
-// This ensures any trailing fragment from an interrupted previous append is closed
-// off and skipped on subsequent reads.
+// AppendEvent appends one or more events to events.jsonl and fills zero
+// timestamps with the current UTC time.
+// Each append writes a leading newline so readers skip any partial line left
+// by an interrupted previous write.
 func (s *FileStore) AppendEvent(ctx context.Context, key RepoKey, runID string, events ...Event) error {
 	if err := ValidateRepoKey(key); err != nil {
 		return err
