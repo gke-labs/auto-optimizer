@@ -34,9 +34,9 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/toolsets/geminicli/toolbox"
 )
 
-// ToolboxBinary is the in-sandbox helper binary that implements the
-// filesystem tools; it must be on the PATH of the sandbox image (see
-// examples/sandboxed-tools/images/geminicli-toolbox).
+// ToolboxBinary names the helper executable that implements the filesystem
+// tools inside the sandbox. The sandbox image must place this binary on PATH,
+// as images/geminicli-toolbox/Dockerfile does.
 const ToolboxBinary = "geminicli-toolbox"
 
 // runToolbox executes one toolbox tool inside the sandbox: it sends the tool
@@ -80,11 +80,13 @@ func objectSchema(properties map[string]any, required ...string) map[string]any 
 	return schema
 }
 
-// ListDirectoryTool lists the entries of a directory in the sandbox.
+// ListDirectoryTool lists files and subdirectories within a sandbox directory
+// using [toolbox.ListDirectoryParams].
 type ListDirectoryTool struct {
 	toolbox.ListDirectoryParams
 }
 
+// Schema returns the [llm.Tool] definition for the list_directory tool.
 func (t *ListDirectoryTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -106,11 +108,15 @@ func (t *ListDirectoryTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes list_directory inside sandbox through [ToolboxBinary]. It
+// reports non-zero tool exit codes in the returned [llm.Message] so the model
+// can adjust its arguments and retry.
 func (t *ListDirectoryTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.ListDirectoryToolName, t)
 }
 
-// ReadFileTool reads a file from the sandbox.
+// ReadFileTool reads a text file from the sandbox and supports optional line
+// ranges through [toolbox.ReadFileParams]. It rejects binary files.
 //
 // TODO: gemini-cli's read_file also handles images (PNG, JPG, GIF, WEBP,
 // SVG, BMP), audio, and PDF files by returning them as inline base64 parts.
@@ -120,6 +126,7 @@ type ReadFileTool struct {
 	toolbox.ReadFileParams
 }
 
+// Schema returns the [llm.Tool] definition for the read_file tool.
 func (t *ReadFileTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -146,15 +153,20 @@ func (t *ReadFileTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes read_file inside sandbox through [ToolboxBinary]. It reports
+// non-zero tool exit codes in the returned [llm.Message] so the model can
+// adjust its arguments and retry.
 func (t *ReadFileTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.ReadFileToolName, t)
 }
 
-// WriteFileTool writes a file in the sandbox.
+// WriteFileTool creates or overwrites a file in the sandbox using
+// [toolbox.WriteFileParams].
 type WriteFileTool struct {
 	toolbox.WriteFileParams
 }
 
+// Schema returns the [llm.Tool] definition for the write_file tool.
 func (t *WriteFileTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -175,15 +187,20 @@ func (t *WriteFileTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes write_file inside sandbox through [ToolboxBinary]. It reports
+// non-zero tool exit codes in the returned [llm.Message] so the model can
+// adjust its arguments and retry.
 func (t *WriteFileTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.WriteFileToolName, t)
 }
 
-// GlobTool finds files matching glob patterns in the sandbox.
+// GlobTool locates sandbox files matching a glob pattern using
+// [toolbox.GlobParams].
 type GlobTool struct {
 	toolbox.GlobParams
 }
 
+// Schema returns the [llm.Tool] definition for the glob tool.
 func (t *GlobTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -208,15 +225,20 @@ func (t *GlobTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes glob inside sandbox through [ToolboxBinary]. It reports
+// non-zero tool exit codes in the returned [llm.Message] so the model can
+// adjust its arguments and retry.
 func (t *GlobTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.GlobToolName, t)
 }
 
-// GrepTool searches file contents in the sandbox.
+// GrepTool searches sandbox file contents for regular expression or literal
+// matches using [toolbox.GrepParams].
 type GrepTool struct {
 	toolbox.GrepParams
 }
 
+// Schema returns the [llm.Tool] definition for the grep_search tool.
 func (t *GrepTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -282,15 +304,20 @@ func (t *GrepTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes grep_search inside sandbox through [ToolboxBinary]. It reports
+// non-zero tool exit codes in the returned [llm.Message] so the model can
+// adjust its arguments and retry.
 func (t *GrepTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.GrepToolName, t)
 }
 
-// ReplaceTool performs an exact-literal-string edit of a file in the sandbox.
+// ReplaceTool replaces exact literal text inside a sandbox file using
+// [toolbox.ReplaceParams].
 type ReplaceTool struct {
 	toolbox.ReplaceParams
 }
 
+// Schema returns the [llm.Tool] definition for the replace tool.
 func (t *ReplaceTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -333,15 +360,20 @@ func (t *ReplaceTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes replace inside sandbox through [ToolboxBinary]. It reports
+// non-zero tool exit codes in the returned [llm.Message] so the model can
+// adjust its arguments and retry.
 func (t *ReplaceTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.ReplaceToolName, t)
 }
 
-// ReadManyFilesTool reads several files from the sandbox at once.
+// ReadManyFilesTool reads and concatenates multiple text files in the sandbox
+// that match glob patterns in [toolbox.ReadManyFilesParams].
 type ReadManyFilesTool struct {
 	toolbox.ReadManyFilesParams
 }
 
+// Schema returns the [llm.Tool] definition for the read_many_files tool.
 func (t *ReadManyFilesTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -374,6 +406,9 @@ func (t *ReadManyFilesTool) Schema() llm.Tool {
 	}
 }
 
+// Run executes read_many_files inside sandbox through [ToolboxBinary]. It
+// reports non-zero tool exit codes in the returned [llm.Message] so the model
+// can adjust its arguments and retry.
 func (t *ReadManyFilesTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	return runToolbox(ctx, sandbox, toolbox.ReadManyFilesToolName, t)
 }
