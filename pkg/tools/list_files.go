@@ -23,7 +23,7 @@ import (
 )
 
 // ListFilesTool lists files and directories inside the sandbox.
-// This tool implements the [Tool] interface. It wraps the standard 'ls' command.
+// This tool implements the [Tool] interface and wraps the standard 'ls' command.
 type ListFilesTool struct {
 	// Path specifies the directory to list.
 	// If empty, the tool lists the current directory.

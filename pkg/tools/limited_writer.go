@@ -19,8 +19,8 @@ import (
 	"sync"
 )
 
-// LimitedWriter is a Writer that limits the amount of data that can be written to it.
-// It is also safe for concurrent use by multiple goroutines (e.g. multiple writers).
+// LimitedWriter limits the amount of data a caller can write to the underlying buffer.
+// It protects its internal buffer to allow safe, concurrent use by multiple goroutines.
 type LimitedWriter struct {
 	mutex     sync.Mutex
 	buffer    bytes.Buffer
@@ -28,6 +28,8 @@ type LimitedWriter struct {
 	truncated bool
 }
 
+// Write appends data to the internal buffer up to the configured limit.
+// If the write exceeds the limit, the writer truncates the remaining data and sets the truncated flag.
 func (w *LimitedWriter) Write(p []byte) (int, error) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
@@ -50,25 +52,28 @@ func (w *LimitedWriter) Write(p []byte) (int, error) {
 	return w.buffer.Write(p)
 }
 
+// String returns the accumulated content of the internal buffer as a string.
 func (w *LimitedWriter) String() string {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.buffer.String()
 }
 
+// Truncated reports whether the writer truncated any of the written data due to the limit.
 func (w *LimitedWriter) Truncated() bool {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.truncated
 }
 
+// Len returns the current length of the buffered data.
 func (w *LimitedWriter) Len() int {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.buffer.Len()
 }
 
-// NewLimitedWriter creates a new LimitedWriter with the given limit.
+// NewLimitedWriter creates a new LimitedWriter with the specified maximum byte limit.
 func NewLimitedWriter(limit int) *LimitedWriter {
 	return &LimitedWriter{limit: limit}
 }

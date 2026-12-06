@@ -23,8 +23,8 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
-// ReadFileTool reads the contents of a specified file from the sandbox.
-// This tool implements the [Tool] interface. It wraps the standard 'cat' command.
+// ReadFileTool reads the contents of a file from the sandbox.
+// This tool implements the [Tool] interface and wraps the standard 'cat' command.
 type ReadFileTool struct {
 	// Path specifies the location of the file to read.
 	Path string `json:"path"`

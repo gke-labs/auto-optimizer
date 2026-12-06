@@ -23,7 +23,7 @@ import (
 )
 
 // RunCommand executes shell commands inside the sandbox.
-// This tool implements the [Tool] interface. It runs commands inside a 'sh' shell.
+// This tool implements the [Tool] interface and runs commands inside a 'sh' shell.
 type RunCommand struct {
 	// Command contains the shell command string to run.
 	Command string `json:"command"`

@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Package tools provides the tool interface and registry for sandboxed tool execution.
-// Forked from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools (commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304).
+// This package forks the upstream implementation from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools
+// at commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304.
 package tools
 
 import (
@@ -42,7 +43,7 @@ type Sandbox interface {
 	ExecCommand(ctx context.Context, opts ExecCommandOptions) (*ExecCommandResult, error)
 }
 
-// ExecCommandResult holds the output and exit code from a run command.
+// ExecCommandResult holds the output and exit code from an executed command.
 type ExecCommandResult struct {
 	// Stdout holds the captured standard output.
 	// ExecCommand only populates this field when ExecCommandOptions.Stdout is nil.
@@ -72,6 +73,6 @@ type ExecCommandOptions struct {
 	// When Stderr is nil, ExecCommand captures the error output and returns it in the result.
 	Stderr io.Writer
 
-	// Stream forces streamed execution using the underlying process service even when all stream fields are nil.
+	// Stream forces streamed execution via the underlying process service even when all stream fields are nil.
 	Stream bool
 }

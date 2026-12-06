@@ -44,7 +44,7 @@ func NewRegistry() *Registry {
 }
 
 // Add registers a tool with the registry.
-// The registry panics if the tool is nil or if it is not a pointer.
+// The registry panics if the tool is nil or if its underlying type is not a pointer.
 func (r *Registry) Add(tool Tool) {
 	if tool == nil {
 		panic("registered tool must not be nil")
@@ -57,7 +57,7 @@ func (r *Registry) Add(tool Tool) {
 	r.tools[name] = tool
 }
 
-// All returns a sorted list of schemas for all registered tools.
+// All returns schemas for all registered tools sorted by name.
 func (r *Registry) All() []llm.Tool {
 	var list []llm.Tool
 	for _, tool := range r.tools {
@@ -75,19 +75,19 @@ func (r *Registry) All() []llm.Tool {
 	return list
 }
 
-// errToolTimeout is the internal cancellation cause set on the context passed
-// to Tool.Run when Registry.ToolTimeout is enabled. context.WithTimeout's
-// Err() reports context.DeadlineExceeded both when our own timeout fires and
-// when an earlier parent deadline expires first, so Err() alone can't tell
-// them apart. Setting this cause via context.WithTimeoutCause lets Call use
-// context.Cause to identify precisely which one happened: Cause reports
-// errToolTimeout only when our own timer fired first: if the parent expired
-// or was cancelled first, Cause reports the parent's cause instead. Never
-// exposed outside this package; callers only ever see the wrapped
-// context.DeadlineExceeded in the returned error (see Call).
+// errToolTimeout represents the internal cancellation cause for the context during tool execution.
+// The registry sets this cause on the context passed to Tool.Run when the registry enables a timeout.
+// The [context.WithTimeout] function's Err method reports [context.DeadlineExceeded] when our timeout fires.
+// It also reports the same error when an earlier parent deadline expires.
+// Therefore, the Err method alone cannot distinguish between these cases.
+// Specifying this cause with [context.WithTimeoutCause] allows the [Registry.Call] method to use [context.Cause] to identify exactly what occurred.
+// The [context.Cause] function reports errToolTimeout only if our own timer fires first.
+// If a caller cancels the parent context first, the [context.Cause] function reports the parent context's cause instead.
+// This package does not expose errToolTimeout.
+// Callers only see the wrapped [context.DeadlineExceeded] error in the returned value.
 var errToolTimeout = errors.New("tool execution timeout")
 
-// Call executes the specified tool call inside the provided sandbox and returns the LLM tool response message.
+// Call executes the tool inside the sandbox and returns the LLM response message.
 func (r *Registry) Call(ctx context.Context, sandbox Sandbox, tc llm.ToolCall) (llm.Message, error) {
 	log := scoped.Log(ctx)
 
