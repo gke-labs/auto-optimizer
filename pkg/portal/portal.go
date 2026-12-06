@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package portal provides a client for binding egress policies to sandbox pods
-// via the Service Portal Controller.
+// Package portal binds per-pod egress policies to sandbox pods through the
+// Service Portal Controller.
+//
+// Sandbox pods deny outbound network traffic until the control plane binds an
+// allowlist policy through the portal. Using the portal keeps credentials and
+// egress enforcement outside the sandbox.
 package portal
 
 import (
@@ -35,7 +39,8 @@ import (
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
 )
 
-// DefaultEgressHosts is the default list of allowed egress hosts for sandbox pods.
+// DefaultEgressHosts lists the default hostnames that sandbox pods can reach
+// over HTTPS when an operator does not specify custom egress hosts.
 var DefaultEgressHosts = []string{
 	"github.com",
 	"proxy.golang.org",
@@ -45,15 +50,30 @@ var DefaultEgressHosts = []string{
 	"files.pythonhosted.org",
 }
 
-// Options configures the Service Portal client.
+// Options holds the configuration for the portal [Client] and sandbox egress
+// allowlists.
 type Options struct {
+	// ControllerAddr sets the gRPC address of the Service Portal Controller.
+	// Leave ControllerAddr empty to disable portal binding.
 	ControllerAddr string
-	CAFile         string
-	TokenFile      string
-	EgressHosts    []string
+
+	// CAFile points to the PEM CA bundle that verifies the controller TLS
+	// certificate.
+	CAFile string
+
+	// TokenFile points to the projected service account token file that
+	// authenticates bind RPCs.
+	TokenFile string
+
+	// EgressHosts lists allowed outbound targets for sandbox pods. Bare
+	// hostnames permit HTTPS on port 443. Entries starting with http:// permit
+	// cleartext HTTP on port 80 or an explicit port.
+	EgressHosts []string
 }
 
-// InitDefaults fills every zero-valued field that has a default with its initial value.
+// InitDefaults populates zero-valued fields in o with their default values.
+// It copies [DefaultEgressHosts] when EgressHosts is empty. It does nothing
+// when o is nil.
 func (o *Options) InitDefaults() {
 	if o == nil {
 		return
@@ -63,7 +83,8 @@ func (o *Options) InitDefaults() {
 	}
 }
 
-// AddFlags binds the portal configuration flags to fs.
+// AddFlags registers the portal CLI flags on fs. It calls [Options.InitDefaults]
+// first so flag help displays the default values.
 func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	o.InitDefaults()
 	fs.StringVar(&o.ControllerAddr, "portal-controller-addr", o.ControllerAddr, "Address of the Service Portal Controller")
@@ -72,7 +93,10 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringSliceVar(&o.EgressHosts, "sandbox-egress-hosts", o.EgressHosts, "Allowed egress hosts for sandboxes (bare host names for HTTPS:443, or http://name[:port] for cleartext HTTP)")
 }
 
-// Validate reports any invalid option values. The portal is off when ControllerAddr is empty.
+// Validate checks that o contains a valid portal configuration. It always
+// validates EgressHosts so operators catch invalid entries even when
+// ControllerAddr is empty. When ControllerAddr is non-empty, Validate also
+// requires CAFile and TokenFile.
 func (o *Options) Validate() error {
 	if o == nil {
 		return errors.New("portal options are required")
@@ -92,28 +116,35 @@ func (o *Options) Validate() error {
 	return nil
 }
 
-// Enabled reports whether the Service Portal client is configured.
+// Enabled reports whether o enables portal binding by setting ControllerAddr.
 func (o Options) Enabled() bool {
 	return o.ControllerAddr != ""
 }
 
-// Binder binds an egress policy to a sandbox pod.
+// Binder attaches an egress policy to a sandbox pod.
 type Binder interface {
+	// Bind applies policy to the sandbox pod with the given podUID.
 	Bind(ctx context.Context, podUID types.UID, policy *portalsv1.EgressPolicy) error
 }
 
-// PolicyRequest identifies the sandbox and its session for which an egress policy is requested.
+// PolicyRequest carries the run and sandbox metadata that a [PolicyFactory]
+// uses to build an egress policy.
 type PolicyRequest struct {
-	RepoURL     string
-	GoalName    string
-	RunID       string
+	// RepoURL holds the repository URL for the run.
+	RepoURL string
+	// GoalName holds the name of the goal for the run.
+	GoalName string
+	// RunID holds the unique identifier of the run.
+	RunID string
+	// SandboxName holds the Kubernetes name of the sandbox receiving the policy.
 	SandboxName string
 }
 
-// PolicyFactory generates an EgressPolicy for a given sandbox and session.
+// PolicyFactory builds an egress policy for the sandbox in req.
 type PolicyFactory func(ctx context.Context, req PolicyRequest) (*portalsv1.EgressPolicy, error)
 
-// Client is a gRPC client that binds egress policies via the Service Portal Controller.
+// Client binds egress policies to sandbox pods over gRPC through the Service
+// Portal Controller.
 type Client struct {
 	conn      *grpc.ClientConn
 	client    portalsv1.PodBindServiceClient
@@ -122,7 +153,9 @@ type Client struct {
 
 var _ Binder = (*Client)(nil)
 
-// New creates a new portal Client configured with opts.
+// New creates a portal [Client] that dials opts.ControllerAddr with TLS
+// credentials from opts.CAFile and any extra dialOpts. It returns an error if
+// opts fails validation or omits ControllerAddr.
 func New(opts Options, dialOpts ...grpc.DialOption) (*Client, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
@@ -146,7 +179,7 @@ func New(opts Options, dialOpts ...grpc.DialOption) (*Client, error) {
 	}, nil
 }
 
-// Close closes the underlying gRPC connection.
+// Close releases the underlying gRPC client connection.
 func (c *Client) Close() error {
 	if c.conn != nil {
 		return c.conn.Close()
@@ -154,7 +187,11 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Bind binds an egress policy to the pod identified by podUID.
+// Bind applies policy to the sandbox pod with the given podUID and waits for
+// the Service Portal Controller to accept it. It reads [Options.TokenFile] on
+// every call so projected service account token rotations take effect without
+// recreating the client. Bind returns an error when the controller refuses the
+// policy or leaves the bind pending.
 func (c *Client) Bind(ctx context.Context, podUID types.UID, policy *portalsv1.EgressPolicy) error {
 	tokenBytes, err := os.ReadFile(c.tokenFile)
 	if err != nil {
@@ -237,8 +274,11 @@ func parseEgressHost(entry string) (egressHost, error) {
 	}, nil
 }
 
-// PolicyForHosts returns an EgressPolicy with an HTTPS rule for bare host names
-// and HTTP rules for http:// entries, with no effects and no credentials.
+// PolicyForHosts converts host entries into a validated egress policy without
+// credentials or effects. Bare hostnames share one HTTPS rule on port 443.
+// Entries starting with http:// produce cleartext HTTP rules on port 80 or the
+// specified port. PolicyForHosts skips empty strings and duplicate entries. It
+// rejects malformed entries and IP addresses.
 func PolicyForHosts(hosts []string) (*portalsv1.EgressPolicy, error) {
 	var bareNames []string
 	var httpRules []*portalsv1.EgressRule
@@ -331,9 +371,10 @@ func repoHost(repoURL string) string {
 	return u.Host
 }
 
-// HostListPolicyFactory returns a PolicyFactory that creates an EgressPolicy with an
-// HTTPS rule for configured bare hosts plus the host from the request's repository
-// URL, and HTTP rules for http:// entries, without duplicates.
+// HostListPolicyFactory returns a [PolicyFactory] that builds policies from
+// hosts and the repository host in each [PolicyRequest]. It deduplicates
+// entries and delegates rule construction to [PolicyForHosts]. Local paths,
+// file URLs, and empty repository URLs contribute no additional host.
 func HostListPolicyFactory(hosts []string) PolicyFactory {
 	return func(ctx context.Context, req PolicyRequest) (*portalsv1.EgressPolicy, error) {
 		var combined []string
@@ -352,7 +393,9 @@ func HostListPolicyFactory(hosts []string) PolicyFactory {
 	}
 }
 
-// PolicyHostnames returns all distinct hostnames referenced across rules in policy.
+// PolicyHostnames extracts the distinct hostnames from the HTTPS, HTTP, and
+// TLS passthrough rules in policy. It preserves first-seen order. It returns
+// nil when policy is nil.
 func PolicyHostnames(policy *portalsv1.EgressPolicy) []string {
 	if policy == nil {
 		return nil
