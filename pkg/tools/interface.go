@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Package tools provides the tool interface and registry for sandboxed tool execution.
-// Forked from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools (commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304).
+// It defines how the LLM interacts with tools that execute inside an isolated sandbox.
+// This package is a fork of kubernetes-sigs/agent-sandbox/examples/sandboxed-tools at commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304.
 package tools
 
 import (
@@ -24,54 +25,63 @@ import (
 )
 
 // Tool defines the interface for all tools that an LLM can invoke.
+// Implementing this interface allows tools to be registered and automatically discovered by the LLM.
 type Tool interface {
-	// Schema returns the schema of the tool, including its name, description, and parameters.
-	// The LLM uses this schema to understand how and when to invoke the tool.
+	// Schema returns the metadata and parameter definitions of the tool.
+	// The LLM uses this schema to understand when to call the tool and what parameters to provide.
 	Schema() llm.Tool
 
-	// Run executes the tool's action inside the provided sandbox and returns the result message.
+	// Run executes the tool's action inside the provided sandbox.
+	// It returns a message containing the execution result or an error if the action fails.
 	Run(ctx context.Context, sandbox Sandbox) (llm.Message, error)
 }
 
-// Sandbox executes commands in an isolated environment.
+// Sandbox defines the interface for executing commands in an isolated environment.
+// This interface decouples tool implementations from the specific sandbox runtime.
 type Sandbox interface {
 	// ExecCommand runs a command inside the sandbox container using the specified options.
-	// When options omit Stdout or Stderr, ExecCommand captures those streams and returns them
-	// in the returned result. ExecCommand returns command exit codes in the result instead
-	// of returning them as errors.
+	// When the options omit Stdout or Stderr, ExecCommand captures those streams and returns them in the result.
+	// ExecCommand returns command exit codes inside the result instead of returning them as errors.
+	// This design choice lets callers inspect failure outputs without handling process exits as system errors.
 	ExecCommand(ctx context.Context, opts ExecCommandOptions) (*ExecCommandResult, error)
 }
 
-// ExecCommandResult holds the output and exit code from a run command.
+// ExecCommandResult holds the outputs and exit status of a completed sandbox command.
+// Callers inspect this result to determine if the command succeeded and to parse its output.
 type ExecCommandResult struct {
-	// Stdout holds the captured standard output.
-	// ExecCommand only populates this field when ExecCommandOptions.Stdout is nil.
+	// Stdout contains the captured standard output of the executed command.
+	// The Sandbox only populates this field when ExecCommandOptions.Stdout is nil.
 	Stdout string
 
-	// Stderr holds the captured standard error.
-	// ExecCommand only populates this field when ExecCommandOptions.Stderr is nil.
+	// Stderr contains the captured standard error of the executed command.
+	// The Sandbox only populates this field when ExecCommandOptions.Stderr is nil.
 	Stderr string
 
-	// ExitCode is the exit status that the process returned.
+	// ExitCode is the numerical exit status returned by the completed command.
+	// A value of zero typically indicates successful execution.
 	ExitCode int
 }
 
-// ExecCommandOptions specifies the execution settings for a sandbox command.
+// ExecCommandOptions specifies the configuration settings for running a command in a sandbox.
+// Callers use these options to customize command input, output redirection, and streaming behavior.
 type ExecCommandOptions struct {
-	// Command contains the executable name and its arguments, such as []string{"sh", "-c", "uname -a"}.
+	// Command contains the executable name followed by its arguments.
+	// For example, []string{"sh", "-c", "uname -a"} runs the uname utility via a shell.
 	Command []string
 
-	// Stdin provides input to the standard input stream of the command.
+	// Stdin provides the standard input stream for the command.
+	// Use this field to send interactive input or stream data to the executing process.
 	Stdin io.Reader
 
 	// Stdout receives the standard output stream of the command.
-	// When Stdout is nil, ExecCommand captures the output and returns it in the result.
+	// When this writer is nil, ExecCommand captures the standard output and returns it in ExecCommandResult.
 	Stdout io.Writer
 
 	// Stderr receives the standard error stream of the command.
-	// When Stderr is nil, ExecCommand captures the error output and returns it in the result.
+	// When this writer is nil, ExecCommand captures the standard error and returns it in ExecCommandResult.
 	Stderr io.Writer
 
-	// Stream forces streamed execution using the underlying process service even when all stream fields are nil.
+	// Stream forces the execution to use streaming mode even when Stdin, Stdout, and Stderr are nil.
+	// This enables real-time interaction and output handling for long-running processes.
 	Stream bool
 }

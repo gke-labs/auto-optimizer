@@ -28,23 +28,26 @@ import (
 )
 
 // Registry manages a collection of tools and routes invocations to them.
+// It serves as a central dispatcher that maps LLM tool calls to their respective Go implementations.
 type Registry struct {
 	tools map[string]Tool
 
-	// ToolTimeout specifies the maximum duration that a single tool invocation can run.
-	// A duration less than or equal to zero disables the timeout.
+	// ToolTimeout specifies the maximum duration allowed for a single tool invocation.
+	// Setting this duration to a value less than or equal to zero disables execution timeouts.
 	ToolTimeout time.Duration
 }
 
-// NewRegistry creates and returns an empty tool registry.
+// NewRegistry creates and initializes an empty Registry.
+// Callers use the returned registry to register and invoke tools.
 func NewRegistry() *Registry {
 	return &Registry{
 		tools: make(map[string]Tool),
 	}
 }
 
-// Add registers a tool with the registry.
-// The registry panics if the tool is nil or if it is not a pointer.
+// Add registers a tool to the registry.
+// This registration allows the tool to be discovered and invoked by its schema name.
+// The method panics if the provided tool is nil or is not a pointer to a struct.
 func (r *Registry) Add(tool Tool) {
 	if tool == nil {
 		panic("registered tool must not be nil")
@@ -57,7 +60,8 @@ func (r *Registry) Add(tool Tool) {
 	r.tools[name] = tool
 }
 
-// All returns a sorted list of schemas for all registered tools.
+// All retrieves the schemas of all registered tools sorted alphabetically by function name.
+// The caller passes these schemas to the LLM so it knows which tools are available.
 func (r *Registry) All() []llm.Tool {
 	var list []llm.Tool
 	for _, tool := range r.tools {
@@ -87,7 +91,9 @@ func (r *Registry) All() []llm.Tool {
 // context.DeadlineExceeded in the returned error (see Call).
 var errToolTimeout = errors.New("tool execution timeout")
 
-// Call executes the specified tool call inside the provided sandbox and returns the LLM tool response message.
+// Call executes the requested tool call inside the provided sandbox.
+// It instantiates a fresh copy of the tool, unmarshals the arguments, and runs the action.
+// It returns the response message of the tool or an error if argument parsing, execution, or timeouts fail.
 func (r *Registry) Call(ctx context.Context, sandbox Sandbox, tc llm.ToolCall) (llm.Message, error) {
 	log := scoped.Log(ctx)
 
