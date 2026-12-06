@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package run orchestrates runs for registered goals.
+// Package run schedules and orchestrates runs for registered goals.
+//
+// [Scheduler] evaluates goals in registered repositories and creates pending
+// runs when a goal changes or meets its schedule. [Orchestrator] reconciles
+// HeroRun custom resources in Kubernetes through sandbox preparation, agent
+// sessions, verification, branch pushing, and pull request creation.
 package run
 
 import (
@@ -29,28 +34,35 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
-// ErrActiveRun is returned by StartRun when the goal already has an active run.
+// ErrActiveRun reports that [Scheduler.StartRun] refused to start a run because the goal already has an active run.
 var ErrActiveRun = errors.New("goal already has an active run")
 
-// ErrOpenPullRequest is returned by StartRun when the goal already has an open pull request.
+// ErrOpenPullRequest reports that [Scheduler.StartRun] refused to start a run because the goal already has an open pull request.
 var ErrOpenPullRequest = errors.New("goal already has an open pull request")
 
-// ErrGoalNotFound is returned by StartRun when the goal is not found in the repository state.
+// ErrGoalNotFound reports that [Scheduler.StartRun] could not find the goal in the repository state.
 var ErrGoalNotFound = errors.New("goal is no longer in the repository")
 
-// DefaultSchedulerInterval is the default tick interval for the scheduler loop.
+// DefaultSchedulerInterval is the default polling interval for the scheduler loop.
 const DefaultSchedulerInterval = 60 * time.Second
 
-// SchedulerOptions configures a Scheduler.
+// SchedulerOptions configures a [Scheduler].
 type SchedulerOptions struct {
-	Store        state.Store
+	// Store reads repositories and goals and writes run snapshots and events.
+	Store state.Store
+	// Orchestrator provides the Kubernetes client and receives notifications for new runs.
 	Orchestrator *Orchestrator
-	Clock        func() time.Time
-	Interval     time.Duration
-	ForgeFor     func(repoURL string) (forge.Forge, error)
+	// Clock returns the current time.
+	// Nil defaults to UTC [time.Now].
+	Clock func() time.Time
+	// Interval sets how often [Scheduler.Run] ticks.
+	// Zero defaults to [DefaultSchedulerInterval].
+	Interval time.Duration
+	// ForgeFor selects the [forge.Forge] for a repository URL to check for open pull requests.
+	ForgeFor func(repoURL string) (forge.Forge, error)
 }
 
-// InitDefaults fills every zero-valued field that has a default with its Default* constant.
+// InitDefaults populates zero-valued fields in o with their default values.
 func (o *SchedulerOptions) InitDefaults() {
 	if o == nil {
 		return
@@ -80,16 +92,21 @@ func (o *SchedulerOptions) Validate() error {
 	return nil
 }
 
-// Scheduler inspects goals and creates pending runs for goals that have changed.
+// Scheduler evaluates goals in registered repositories and creates pending runs when goals qualify.
 type Scheduler struct {
-	Store        state.Store
+	// Store reads repositories and goals and writes run snapshots and events.
+	Store state.Store
+	// Orchestrator provides the Kubernetes client and receives notifications for new runs.
 	Orchestrator *Orchestrator
-	Clock        func() time.Time
-	Interval     time.Duration
-	ForgeFor     func(repoURL string) (forge.Forge, error)
+	// Clock returns the current time when non-nil.
+	Clock func() time.Time
+	// Interval sets the tick interval for [Scheduler.Run].
+	Interval time.Duration
+	// ForgeFor selects the [forge.Forge] for a repository URL to check for open pull requests.
+	ForgeFor func(repoURL string) (forge.Forge, error)
 }
 
-// NewScheduler creates a new Scheduler with the given options.
+// NewScheduler applies defaults to opts, validates opts, and returns a configured [Scheduler].
 func NewScheduler(opts SchedulerOptions) (*Scheduler, error) {
 	opts.InitDefaults()
 	if err := opts.Validate(); err != nil {
@@ -119,7 +136,7 @@ func (s *Scheduler) interval() time.Duration {
 	return DefaultSchedulerInterval
 }
 
-// Run begins the scheduler loop, ticking every interval until ctx is cancelled.
+// Run executes an immediate tick and then ticks on the configured interval until ctx ends.
 func (s *Scheduler) Run(ctx context.Context) error {
 	log := scoped.Log(ctx)
 	interval := s.interval()
@@ -146,7 +163,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
-// Tick lists repositories and their goals, creating Pending runs for eligible changed goals.
+// Tick inspects all registered repositories and starts pending runs for eligible goals.
 func (s *Scheduler) Tick(ctx context.Context) error {
 	if s.Store == nil {
 		return errors.New("state store is required")
@@ -270,18 +287,17 @@ func (s *Scheduler) tickRepo(ctx context.Context, repo *state.Repo) error {
 	return errors.Join(errs...)
 }
 
-// StartOptions configures a run started by Scheduler.StartRun.
+// StartOptions configures metadata for a run created by [Scheduler.StartRun].
 type StartOptions struct {
-	// Reason describes why the run was started.
+	// Reason describes why the caller or scheduler started the run.
 	Reason string
 
-	// StartedByUser is the login of the user who started the run.
+	// StartedByUser identifies the user login that triggered the run manually.
 	StartedByUser string
 }
 
-// StartRun validates and creates a new Pending run for a named goal in repo.
-// It refuses with an error if the goal already has a non-terminal run, an open pull request,
-// or if the goal is no longer in the repository.
+// StartRun validates goalName in repo and creates a new pending HeroRun.
+// It returns [ErrGoalNotFound], [ErrActiveRun], or [ErrOpenPullRequest] when the goal cannot start a new run.
 func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName string, opts StartOptions) (*state.Run, error) {
 	if s.Store == nil {
 		return nil, errors.New("state store is required")

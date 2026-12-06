@@ -31,8 +31,8 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
-// GetRun reads a HeroRun custom resource from kube-apiserver by run ID and converts it to a state.Run.
-// If the HeroRun is not found, it returns state.ErrNotFound.
+// GetRun reads the HeroRun custom resource for runID from kube-apiserver and converts it to a [state.Run].
+// It returns [state.ErrNotFound] when no HeroRun exists for runID in namespace.
 func GetRun(ctx context.Context, c client.Client, namespace, runID string) (*state.Run, error) {
 	name := sandboxNameForRun(runID)
 	var hr herorunv1alpha1.HeroRun
@@ -49,9 +49,9 @@ func GetRun(ctx context.Context, c client.Client, namespace, runID string) (*sta
 	return run, nil
 }
 
-// ListRuns reads HeroRun custom resources from kube-apiserver for a repository and converts them to state.Runs.
-// If repo is the zero RepoKey, all HeroRuns in the namespace are returned.
-// Returned runs are sorted by ID in ascending order.
+// ListRuns reads HeroRun custom resources in namespace from kube-apiserver and converts them to [state.Run] values.
+// When repo is non-zero, ListRuns keeps only runs belonging to repo.
+// ListRuns sorts the returned runs by ID in ascending order.
 func ListRuns(ctx context.Context, c client.Client, namespace string, repo state.RepoKey) ([]*state.Run, error) {
 	var hrList herorunv1alpha1.HeroRunList
 	if err := c.List(ctx, &hrList, client.InNamespace(namespace)); err != nil {
@@ -77,7 +77,8 @@ func ListRuns(ctx context.Context, c client.Client, namespace string, repo state
 	return runs, nil
 }
 
-// HeroRunPhase returns the phase of a HeroRun, defaulting an empty phase to PhasePending.
+// HeroRunPhase returns the status phase of hr.
+// It returns [state.PhasePending] when hr has an empty status phase.
 func HeroRunPhase(hr *herorunv1alpha1.HeroRun) state.RunPhase {
 	if hr.Status.Phase == "" {
 		return state.PhasePending
@@ -85,10 +86,8 @@ func HeroRunPhase(hr *herorunv1alpha1.HeroRun) state.RunPhase {
 	return state.RunPhase(hr.Status.Phase)
 }
 
-// HeroRunToRun converts a HeroRun custom resource into a state.Run.
-// This conversion is temporary scaffolding while run state is migrated from
-// state.Run in run.json to the HeroRun custom resource in kube-apiserver,
-// and will be removed once state.Run is phased out.
+// HeroRunToRun converts a HeroRun custom resource into a [state.Run] for callers and run snapshots.
+// It returns an error when hr.Spec.Repository is non-empty and fails URL parsing.
 func HeroRunToRun(hr *herorunv1alpha1.HeroRun) (*state.Run, error) {
 	run := &state.Run{
 		ID:                 hr.Spec.RunID,
@@ -160,14 +159,9 @@ func HeroRunToRun(hr *herorunv1alpha1.HeroRun) (*state.Run, error) {
 	return run, nil
 }
 
-// HeroRunFromRun converts a state.Run into a HeroRun custom resource.
-// This conversion is temporary scaffolding while run state is migrated from
-// state.Run in run.json to the HeroRun custom resource in kube-apiserver,
-// and will be removed once state.Run is phased out.
-//
-// Note: state.Run carries only state.RepoKey, not the full repository forge URL.
-// Spec.Repository is left empty here and populated by the caller creating the
-// HeroRun (such as the scheduler or orchestrator) from state.Repo.URL.
+// HeroRunFromRun converts a [state.Run] into a HeroRun custom resource.
+// Because [state.Run] stores only a [state.RepoKey] instead of the full forge URL, HeroRunFromRun leaves Spec.Repository empty.
+// Callers creating a HeroRun must set Spec.Repository from [state.Repo].URL.
 func HeroRunFromRun(run *state.Run) *herorunv1alpha1.HeroRun {
 	hr := &herorunv1alpha1.HeroRun{
 		TypeMeta: metav1.TypeMeta{
