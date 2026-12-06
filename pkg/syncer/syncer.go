@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package syncer polls registered repositories, discovers goals in .goals/,
-// and records them in the state store. The syncer is the only writer of
-// repo.json and goal.json.
+// Package syncer polls registered repositories to discover goal definitions
+// under .goals/ and synchronize them into the state store.
+//
+// A [Syncer] acts as the single writer of repo.json and goal.json records so
+// concurrent components can read repository and goal metadata safely.
 package syncer
 
 import (
@@ -33,21 +35,39 @@ import (
 )
 
 const (
-	// DefaultPollInterval is the baseline polling period.
+	// DefaultPollInterval is the baseline time a [Syncer] waits between polling
+	// cycles when [Options.PollInterval] is zero or negative.
 	DefaultPollInterval = 60 * time.Second
-	// DefaultJitter is the maximum deviation applied to the polling period.
+
+	// DefaultJitter is the maximum random offset a [Syncer] adds to or subtracts
+	// from each polling interval when [Options.Jitter] is zero or negative.
+	// Random jitter spreads forge requests over time instead of polling on a
+	// fixed schedule.
 	DefaultJitter = 10 * time.Second
 )
 
-// Options configures a Syncer.
+// Options configures a [Syncer].
 type Options struct {
-	Store        state.Store
-	Forge        forge.Forge
+	// Store persists repository and goal records that the syncer discovers.
+	// [New] requires a non-nil Store.
+	Store state.Store
+
+	// Forge queries repository refs and fetches .goals/ subtrees from remotes.
+	// [New] requires a non-nil Forge.
+	Forge forge.Forge
+
+	// PollInterval sets the baseline wait duration between polling cycles.
+	// A zero or negative value selects [DefaultPollInterval].
 	PollInterval time.Duration
-	Jitter       time.Duration
+
+	// Jitter bounds the random offset that a [Syncer] applies around each
+	// polling interval.
+	// A zero or negative value selects [DefaultJitter].
+	Jitter time.Duration
 }
 
-// Syncer periodically polls registered repositories to discover and update goals.
+// Syncer polls registered repositories on a schedule to discover goal files
+// under .goals/ and keep the state store aligned with each repository head.
 type Syncer struct {
 	store        state.Store
 	forge        forge.Forge
@@ -55,7 +75,10 @@ type Syncer struct {
 	jitter       time.Duration
 }
 
-// New creates a new Syncer.
+// New validates opts and returns a configured [Syncer].
+// It returns an error when opts.Store or opts.Forge is nil.
+// Non-positive PollInterval and Jitter values fall back to [DefaultPollInterval]
+// and [DefaultJitter].
 func New(opts Options) (*Syncer, error) {
 	if opts.Store == nil {
 		return nil, errors.New("state store is required")
@@ -82,7 +105,11 @@ func New(opts Options) (*Syncer, error) {
 	}, nil
 }
 
-// Run begins the polling loop until ctx is cancelled.
+// Run polls registered repositories until ctx ends and returns ctx.Err().
+// It runs an initial [Syncer.SyncOnce] pass immediately so callers do not wait
+// a full polling interval before discovering goals.
+// Run logs non-cancellation sync errors and continues polling so transient
+// failures do not halt background discovery.
 func (s *Syncer) Run(ctx context.Context) error {
 	log := scoped.Log(ctx)
 	log.Info("starting syncer loop", "interval", s.pollInterval)
@@ -127,7 +154,10 @@ func (s *Syncer) nextInterval() time.Duration {
 	return interval
 }
 
-// SyncOnce polls all registered repositories once.
+// SyncOnce polls every registered repository in the state store once.
+// It stops immediately and returns ctx.Err() if ctx ends between repositories.
+// SyncOnce continues past individual repository failures and joins their errors
+// so one failing repository does not block syncing others.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
 	repos, err := s.store.ListRepos(ctx)
 	if err != nil {
@@ -147,7 +177,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// SyncRepo checks for updates in a single repository and updates its goals.
+// SyncRepo inspects a single repository and synchronizes its goal records with
+// the remote head commit.
+// It resolves the head commit from repo.DefaultBranch, falling back to main or
+// master.
+// SyncRepo returns nil without fetching files when repo.HeadCommit already
+// matches.
+//
+// When the head commit advances, SyncRepo fetches only the .goals/ subtree so
+// it avoids reading unrelated repository blobs.
+// It writes new or modified goal records while preserving existing BestValue
+// and LastRunID fields.
+// It also deletes records for removed goal files and updates repo.json with the
+// new head commit.
 func (s *Syncer) SyncRepo(ctx context.Context, repo *state.Repo) error {
 	log := scoped.Log(ctx)
 
