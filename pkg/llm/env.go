@@ -23,19 +23,24 @@ import (
 	"golang.org/x/oauth2/google"
 )
 
-// defaultTokenSource is used by NewFromEnv to obtain a DefaultTokenSource.
-// Tests can override it to avoid requiring real Google Cloud credentials.
+// defaultTokenSource obtains a Google Application Default Credentials token
+// source for NewFromEnv. Tests override it to avoid real cloud credentials.
 var defaultTokenSource = func(ctx context.Context, scope ...string) (oauth2.TokenSource, error) {
 	return google.DefaultTokenSource(ctx, scope...)
 }
 
-// NewFromEnv returns the ChatClient for modelName: the built-in fakes for
-// FakeModelEliza or FakeModelScript (which need no API key), otherwise the OpenAI-compatible
-// client configured from the environment.
+// NewFromEnv constructs a [ChatClient] for modelName from process environment
+// variables.
+// It returns an [ElizaClient] for [FakeModelEliza] and a [ScriptClient] from
+// [NewScriptClientFromEnv] for [FakeModelScript] without requiring API keys.
 //
-// An explicit GEMINI_API_KEY takes precedence. When OPENAI_BASE_URL is unset
-// and VERTEX_PROJECT is set, Vertex AI mode with Workload Identity is selected
-// automatically, using VERTEX_LOCATION (defaulting to "global").
+// For other models, NewFromEnv checks GEMINI_API_KEY first and pairs it with
+// OPENAI_BASE_URL when set.
+// When GEMINI_API_KEY and OPENAI_BASE_URL are unset and VERTEX_PROJECT is set,
+// it targets Vertex AI at VERTEX_LOCATION or "global" using Google Application
+// Default Credentials.
+// Otherwise it uses OPENAI_API_KEY with OPENAI_BASE_URL.
+// It returns an error when the environment provides no credentials.
 func NewFromEnv(modelName string) (ChatClient, error) {
 	if modelName == FakeModelEliza {
 		return &ElizaClient{}, nil
