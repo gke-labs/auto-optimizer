@@ -12,27 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package forge defines the interface and implementations for interacting
-// with remote git repositories and forge hosts.
+// Package forge defines interfaces and implementations for remote git
+// repositories and forge hosts.
 //
-// Ref Advertisement and Caching:
-// GitRemote implements ListRefs and DefaultBranch for http:// and https:// remotes
-// using net/http over smart HTTP (Git protocol v2 with fallback to v0).
+// # Ref advertisement and caching
 //
-// Observed caching behavior of ref advertisement endpoints:
+// [GitRemote] implements ListRefs and DefaultBranch for HTTP and HTTPS remotes
+// over smart HTTP using net/http. It negotiates Git protocol v2 and falls back
+// to protocol v0 when a server does not support v2.
+//
 // Neither GitHub nor a standard git http-backend returns an ETag header for
-// /info/refs?service=git-upload-pack or /git-upload-pack endpoints. Both servers
-// emit "Cache-Control: no-cache, max-age=0, must-revalidate" (along with
-// "Expires: Fri, 01 Jan 1980 00:00:00 GMT" and "Pragma: no-cache"). Consequently,
-// conditional requests (If-None-Match) cannot bypass ref listing on GitHub or
-// plain git http-backend, so the syncer's 60-second poll makes an un-cached ref
-// advertisement request every polling interval. However, if a server or proxy does
-// provide an ETag, GitRemote caches it and sends If-None-Match, treating 304 Not
-// Modified as "no change" without parsing.
+// /info/refs?service=git-upload-pack or /git-upload-pack responses. Both servers
+// emit Cache-Control no-cache directives. Conditional If-None-Match requests
+// therefore cannot bypass ref listing against those servers. When a server or
+// proxy returns an ETag, [GitRemote] caches it and sends If-None-Match on later
+// polls. A 304 Not Modified response lets [GitRemote] reuse the cached refs
+// without re-parsing.
 //
-// Non-HTTP schemes (such as file:// or local filesystem paths) continue to use
-// go-git's Remote.ListContext so that local repositories in tests and offline
-// environments keep working.
+// For non-HTTP remotes such as local paths or file URLs, [GitRemote] delegates
+// ref listing to go-git so offline workflows and tests keep working.
 package forge
 
 import (
@@ -48,18 +46,21 @@ import (
 	"time"
 )
 
-// Forge abstracts operations on git repositories such as listing refs and fetching file trees.
+// Forge abstracts git repository operations such as listing refs and fetching
+// file trees.
 type Forge interface {
-	// ListRefs queries the remote repository and returns a map of reference names to commit SHAs.
+	// ListRefs queries the remote repository and returns a map from reference
+	// names to commit SHAs.
 	ListRefs(ctx context.Context, repoURL string) (map[string]string, error)
 
-	// FetchTree fetches the repository tree at a specific commit as an fs.FS.
-	// If prefix is non-empty, only files under that path prefix are read;
-	// blobs outside the prefix are skipped without reading their contents.
-	// If prefix is empty, all files in the tree are fetched.
+	// FetchTree fetches the repository tree at commit as an [fs.FS].
+	// When prefix is non-empty, FetchTree reads only files under prefix and
+	// skips blobs outside that path. When prefix is empty, FetchTree fetches
+	// every file in the tree.
 	FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error)
 
-	// DefaultBranch returns the default branch name of the remote repository (e.g. "main").
+	// DefaultBranch returns the default branch name of the remote repository,
+	// such as "main".
 	DefaultBranch(ctx context.Context, repoURL string) (string, error)
 }
 
@@ -74,45 +75,64 @@ func PathMatchesPrefix(filePath, prefix string) bool {
 	return cleanPath == cleanPrefix || strings.HasPrefix(cleanPath, cleanPrefix+"/")
 }
 
-// ChangeRequestCreator creates and lists change requests / pull requests.
+// ChangeRequestCreator opens and lists pull requests on a forge.
 type ChangeRequestCreator interface {
 	// OpenPullRequest opens a pull request on the forge repository.
 	OpenPullRequest(ctx context.Context, repoURL, head, base, title, body string) (*PullRequest, error)
 
-	// ListPullRequests lists pull requests for the repository, optionally filtering by head branch prefix.
+	// ListPullRequests returns pull requests for repoURL. When headPrefix is
+	// non-empty, it returns only pull requests whose head branch starts with
+	// headPrefix.
 	ListPullRequests(ctx context.Context, repoURL, headPrefix string) ([]PullRequest, error)
 }
 
-// PushCredentialer provides credentials needed for control-plane git push operations.
+// PushCredentialer supplies HTTP basic auth credentials for control-plane git
+// pushes.
 type PushCredentialer interface {
-	// PushCredentials returns username and password for pushing to repoURL.
+	// PushCredentials returns the username and password for pushing to repoURL.
 	PushCredentials(repoURL string) (username, password string)
 }
 
-// PullRequest represents a pull request or change request on a forge.
+// PullRequest represents a pull request on a forge.
 type PullRequest struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	Head      string    `json:"head"`
-	HeadSHA   string    `json:"headSHA,omitempty"`
-	Base      string    `json:"base"`
-	URL       string    `json:"url"`
-	State     string    `json:"state"`
+	// Number is the forge-assigned pull request number.
+	Number int `json:"number"`
+	// Title is the pull request title.
+	Title string `json:"title"`
+	// Body is the pull request description.
+	Body string `json:"body"`
+	// Head is the source branch name.
+	Head string `json:"head"`
+	// HeadSHA is the latest commit SHA on the head branch.
+	HeadSHA string `json:"headSHA,omitempty"`
+	// Base is the target branch name.
+	Base string `json:"base"`
+	// URL is the web URL of the pull request.
+	URL string `json:"url"`
+	// State is the lifecycle state from the forge, such as "open" or "closed".
+	State string `json:"state"`
+	// UpdatedAt is the timestamp when the forge last updated the pull request.
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
-// ErrPullRequestExists is a sentinel error indicating that a pull request already exists.
+// ErrPullRequestExists reports that an open pull request already exists for the
+// requested head and base branches.
 var ErrPullRequestExists = errors.New("pull request already exists")
 
-// PullRequestExistsError is returned when a pull request already exists for a head/base branch.
+// PullRequestExistsError describes a conflict when an open pull request already
+// exists for a head and base branch pair.
 type PullRequestExistsError struct {
-	Repo    string
-	Head    string
-	Base    string
+	// Repo is the repository URL where the conflict occurred.
+	Repo string
+	// Head is the source branch name.
+	Head string
+	// Base is the target branch name.
+	Base string
+	// Message holds optional detail from the forge.
 	Message string
 }
 
+// Error formats the pull request conflict message.
 func (e *PullRequestExistsError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("pull request already exists for %s (%s -> %s): %s", e.Repo, e.Head, e.Base, e.Message)
@@ -120,23 +140,30 @@ func (e *PullRequestExistsError) Error() string {
 	return fmt.Sprintf("pull request already exists for %s (%s -> %s)", e.Repo, e.Head, e.Base)
 }
 
+// Is reports whether target matches [ErrPullRequestExists].
 func (e *PullRequestExistsError) Is(target error) bool {
 	return target == ErrPullRequestExists
 }
 
-// ErrRateLimitExceeded is a sentinel error indicating that the forge rate limit floor was reached.
+// ErrRateLimitExceeded reports that remaining forge API quota fell below the
+// configured safety floor.
 var ErrRateLimitExceeded = errors.New("rate limit floor reached")
 
-// RateLimitFloorError is returned when remaining API rate limit is below the configured floor.
+// RateLimitFloorError describes a skipped forge call because remaining API
+// quota fell below the configured floor.
 type RateLimitFloorError struct {
+	// Remaining is the remaining API call count from the forge.
 	Remaining int
-	Floor     int
+	// Floor is the minimum remaining quota the client requires before making read calls.
+	Floor int
 }
 
+// Error formats the remaining quota and configured floor.
 func (e *RateLimitFloorError) Error() string {
 	return fmt.Sprintf("rate limit remaining (%d) is below floor (%d)", e.Remaining, e.Floor)
 }
 
+// Is reports whether target matches [ErrRateLimitExceeded].
 func (e *RateLimitFloorError) Is(target error) bool {
 	return target == ErrRateLimitExceeded
 }

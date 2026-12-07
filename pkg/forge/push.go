@@ -32,16 +32,21 @@ import (
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 )
 
-// ErrBranchMoved is returned when pushing a branch fails because the remote branch moved.
+// ErrBranchMoved reports that a push failed because the remote branch moved.
 var ErrBranchMoved = errors.New("remote branch moved")
 
-// BranchMovedError is returned when a push fails because the remote branch moved.
+// BranchMovedError describes a push failure when a concurrent update moves the
+// remote branch.
 type BranchMovedError struct {
+	// Branch is the short branch name that failed to push.
 	Branch string
+	// Remote is the host or scheme label identifying the remote repository.
 	Remote string
-	Err    error
+	// Err is the underlying transport or push error, if any.
+	Err error
 }
 
+// Error formats the branch movement failure message.
 func (e *BranchMovedError) Error() string {
 	if e.Err != nil {
 		return fmt.Sprintf("remote branch %s on %s moved: %v", e.Branch, e.Remote, e.Err)
@@ -49,24 +54,36 @@ func (e *BranchMovedError) Error() string {
 	return fmt.Sprintf("remote branch %s on %s moved", e.Branch, e.Remote)
 }
 
+// Is reports whether target matches [ErrBranchMoved] or an error in Err's chain.
 func (e *BranchMovedError) Is(target error) bool {
 	return target == ErrBranchMoved || (e.Err != nil && errors.Is(e.Err, target))
 }
 
+// Unwrap returns the underlying push error.
 func (e *BranchMovedError) Unwrap() error {
 	return e.Err
 }
 
-// PushPackfileOptions configures a packfile push operation.
+// PushPackfileOptions configures a [PushPackfile] operation.
 type PushPackfileOptions struct {
-	RemoteURL   string
-	Branch      string        // for example auto-optimizer/<goal>/<run-id>
-	Tip, Base   plumbing.Hash // Tip must be reachable to Base through the packfile's commits
-	Packfile    io.Reader
-	Credentials PushCredentialer // may be nil for unauthenticated remotes
+	// RemoteURL is the destination git repository URL.
+	RemoteURL string
+	// Branch is the destination branch name, such as "auto-optimizer/<goal>/<run-id>".
+	Branch string
+	// Tip is the commit hash to publish on Branch.
+	Tip plumbing.Hash
+	// Base is the ancestor commit hash that Tip must reach through the imported commits.
+	Base plumbing.Hash
+	// Packfile streams the git packfile containing commits between Base and Tip.
+	Packfile io.Reader
+	// Credentials supplies HTTP basic auth for the push. Leave nil for unauthenticated remotes.
+	Credentials PushCredentialer
 }
 
-// PushPackfile imports a packfile into a temporary bare repository and pushes Tip to Branch on the remote.
+// PushPackfile imports opts.Packfile into a temporary bare repository and
+// pushes opts.Tip to opts.Branch on the remote. It verifies that opts.Tip
+// reaches opts.Base before pushing. It guards existing remote branches with
+// force-with-lease so concurrent remote updates return [BranchMovedError].
 func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 	remoteHost := "unknown"
 	u, err := url.Parse(opts.RemoteURL)

@@ -50,12 +50,11 @@ type httpCacheEntry struct {
 	defaultBranch string
 }
 
-// GitRemote implements Forge and PushCredentialer. For http:// and https:// remotes,
-// ref advertisement (ListRefs and DefaultBranch) is executed over smart HTTP using net/http,
-// supporting Git protocol v2 with v0 fallback, conditional requests with ETags, and
-// single-response HEAD symref resolution for DefaultBranch. Non-HTTP schemes (such as file://
-// or local filesystem paths) fall back to go-git's ListContext. Depth-1 in-memory fetches
-// (FetchTree) use go-git.
+// GitRemote implements [Forge] and [PushCredentialer]. For HTTP and HTTPS
+// remotes, ListRefs and DefaultBranch use smart HTTP over net/http with Git
+// protocol v2 and protocol v0 fallback, ETag caching, and single-response HEAD
+// symref resolution. Non-HTTP schemes such as local paths and file URLs fall
+// back to go-git. FetchTree performs depth-1 in-memory fetches with go-git.
 type GitRemote struct {
 	username   string
 	password   string
@@ -149,9 +148,9 @@ func copyRefs(m map[string]string) map[string]string {
 	return cp
 }
 
-// ListRefs queries the remote repository's ref advertisement. For http:// and https://
-// remotes, it queries smart HTTP using net/http (Git protocol v2 with v0 fallback).
-// Non-HTTP schemes fall back to go-git's ListContext.
+// ListRefs queries the remote repository's ref advertisement. For HTTP and
+// HTTPS remotes, it uses smart HTTP over net/http with Git protocol v2 and v0
+// fallback. Non-HTTP schemes fall back to go-git's ListContext.
 func (g *GitRemote) ListRefs(ctx context.Context, repoURL string) (map[string]string, error) {
 	if isHTTPURL(repoURL) {
 		refs, _, err := g.discoverSmartHTTP(ctx, repoURL)
@@ -160,10 +159,10 @@ func (g *GitRemote) ListRefs(ctx context.Context, repoURL string) (map[string]st
 	return g.listRefsGoGit(ctx, repoURL)
 }
 
-// DefaultBranch queries the remote repository to determine its default branch from the HEAD symref.
-// For http:// and https:// remotes, the default branch is extracted directly from the HEAD
-// symref target in the smart HTTP ref advertisement response without a second round trip.
-// Non-HTTP schemes fall back to go-git's ListContext.
+// DefaultBranch determines the remote repository's default branch from its
+// HEAD symref. For HTTP and HTTPS remotes, it reads the HEAD symref directly
+// from the smart HTTP ref advertisement without a second round trip. Non-HTTP
+// schemes fall back to go-git's ListContext.
 func (g *GitRemote) DefaultBranch(ctx context.Context, repoURL string) (string, error) {
 	if isHTTPURL(repoURL) {
 		_, defaultBranch, err := g.discoverSmartHTTP(ctx, repoURL)
@@ -226,10 +225,10 @@ func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (str
 	return "", fmt.Errorf("remote %s has no HEAD symref", repoURL)
 }
 
-// FetchTree performs a depth-1 in-memory fetch of the commit and returns its tree as an fs.FS.
-// If prefix is non-empty, only files under that path prefix are read by finding the subtree;
-// blobs outside the prefix are skipped without reading their contents. If prefix is empty,
-// all files in the tree are fetched.
+// FetchTree performs a depth-1 in-memory fetch of commit and returns its tree
+// as an [fs.FS]. When prefix is non-empty, FetchTree reads only the subtree
+// under prefix and skips blobs outside that path. When prefix is empty,
+// FetchTree fetches every file in the tree.
 func (g *GitRemote) FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error) {
 	storer := memory.NewStorage()
 	r, err := git.CloneContext(ctx, storer, nil, &git.CloneOptions{
