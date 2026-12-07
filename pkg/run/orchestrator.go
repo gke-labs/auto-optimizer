@@ -60,13 +60,13 @@ import (
 )
 
 const (
-	// LabelRun is the Sandbox label key containing the run ID.
+	// LabelRun is the Kubernetes label key that stores the run ID.
 	LabelRun = "auto-optimizer.labs.gke.io/run"
-	// LabelRepo is the label key containing the sanitized repository identifier.
+	// LabelRepo is the Kubernetes label key that stores the sanitized repository identifier.
 	LabelRepo = "auto-optimizer.labs.gke.io/repo"
-	// LabelGoal is the label key containing the sanitized goal name.
+	// LabelGoal is the Kubernetes label key that stores the sanitized goal name.
 	LabelGoal = "auto-optimizer.labs.gke.io/goal"
-	// AnnotationRepo is the Sandbox annotation key containing the repository key.
+	// AnnotationRepo is the Kubernetes annotation key that stores the repository key.
 	AnnotationRepo = "auto-optimizer.labs.gke.io/repo"
 
 	// workspaceRunIDFile tracks the active run ID inside /workspace (outside /workspace/repo)
@@ -91,20 +91,20 @@ const (
 	// DefaultMaxDuration is the default maximum duration for a run when the goal does not specify budget.maxDuration.
 	DefaultMaxDuration = 1 * time.Hour
 
-	// DefaultSessionRotation is the default interval after which an eternal goal's root Session is rotated.
+	// DefaultSessionRotation is the default interval before the orchestrator rotates an eternal goal's root session.
 	DefaultSessionRotation = 24 * time.Hour
 
-	// RotationGrace is the grace period given to an eternal goal's root Session to finish after a rotation message is sent.
+	// RotationGrace is the grace period the orchestrator allows an eternal goal's root session to finish after requesting rotation.
 	RotationGrace = 15 * time.Minute
 
 	// DefaultWorkspaceSize is the default storage request size for run workspace claims.
 	DefaultWorkspaceSize = "10Gi"
 
-	// SandboxShutdownGrace is the grace period added to a run's deadline when computing its Sandbox shutdown time.
+	// SandboxShutdownGrace is the buffer the orchestrator adds to a run deadline when setting the sandbox shutdown time.
 	SandboxShutdownGrace = 15 * time.Minute
 
-	// EternalSandboxLifetime is the bounded safety-net lifetime for a Sandbox pod in an eternal goal run.
-	// Expired sandboxes are recreated on the next tool call over the persistent workspace.
+	// EternalSandboxLifetime is the safety-net lifetime for a sandbox pod in an eternal goal run.
+	// The session harness recreates an expired sandbox on the next tool call over the persistent workspace.
 	EternalSandboxLifetime = 24 * time.Hour
 
 	// readySafetyRequeueInterval is the slow safety requeue interval when waiting for a Sandbox to become ready.
@@ -119,63 +119,84 @@ type runIndexEntry struct {
 	runID string
 }
 
-// OrchestratorOptions configures the run Orchestrator.
+// OrchestratorOptions configures an [Orchestrator].
 type OrchestratorOptions struct {
-	Store             state.Store      `options:"-"`
-	SessionStore      session.Store    `options:"-"`
-	Harness           *session.Harness `options:"-"`
-	Clock             func() time.Time `options:"-"`
-	MaxTurns          int              `desc:"Maximum number of session turns before ending a run"`
-	MaxConcurrentRuns int              `desc:"Maximum number of concurrent runs reconciled"`
-	MaxSessionDepth   int              `desc:"Maximum depth of child sessions in the session tree"`
+	// Store persists repositories, goals, run events, and run snapshots.
+	Store state.Store `options:"-"`
 
-	// GitAuthor is the identity configured as git user.name and user.email in
-	// each run's sandbox, as `Name <email>`.
+	// SessionStore holds an optional session store associated with runs.
+	// [NewOrchestrator] does not read SessionStore directly because the session controller manages session persistence.
+	SessionStore session.Store `options:"-"`
+
+	// Harness manages sandbox lifecycles and provides base session options for runs.
+	Harness *session.Harness `options:"-"`
+
+	// Clock returns the current time.
+	// Nil defaults to [time.Now].
+	Clock func() time.Time `options:"-"`
+
+	// MaxTurns limits the number of session turns for a non-eternal run.
+	// Zero defaults to [DefaultMaxTurns].
+	MaxTurns int `desc:"Maximum number of session turns before ending a run"`
+
+	// MaxConcurrentRuns limits how many runs the orchestrator reconciles at once.
+	// Zero defaults to [DefaultMaxConcurrentRuns].
+	MaxConcurrentRuns int `desc:"Maximum number of concurrent runs reconciled"`
+
+	// MaxSessionDepth limits the nesting depth of child sessions in a session tree.
+	// Zero defaults to [DefaultMaxSessionDepth].
+	MaxSessionDepth int `desc:"Maximum depth of child sessions in the session tree"`
+
+	// GitAuthor specifies the git identity in "Name <email>" format that the orchestrator configures inside each sandbox.
 	GitAuthor string `options:"-"`
 
-	// PRPublicURL is the optional public base URL used for run page links in pull request bodies.
+	// PRPublicURL is the optional public base URL that the orchestrator uses to link run pages in pull request bodies.
 	PRPublicURL string `desc:"Optional public base URL used for run page links in pull request bodies, for example https://ao.example.com"`
 
+	// ReadyTimeout limits how long the orchestrator waits for a sandbox to become ready.
+	// Zero defaults to [DefaultReadyTimeout].
 	ReadyTimeout time.Duration `desc:"Maximum duration to wait for a sandbox to become ready"`
 
-	// KubeClient is the controller-runtime client used to store and reconcile HeroRun custom resources.
+	// KubeClient reads and updates Kubernetes HeroRun, Session, SessionMessage, and PersistentVolumeClaim resources.
 	KubeClient client.Client `options:"-"`
 
-	// VerifyTimeout is the maximum duration for running a goal's verify command.
+	// VerifyTimeout limits how long a goal's verify command may run.
+	// Zero defaults to [DefaultVerifyTimeout].
 	VerifyTimeout time.Duration `desc:"Maximum duration for running a goal's verify command"`
 
-	// DefaultMaxDuration is the default maximum duration for a run when the goal does not specify budget.maxDuration.
-	// When unset or <= 0, defaults to DefaultMaxDuration (1 hour).
+	// DefaultMaxDuration sets the maximum run duration when a goal omits budget.maxDuration.
+	// Zero defaults to [DefaultMaxDuration].
 	DefaultMaxDuration time.Duration `desc:"Default maximum duration for a run when the goal does not specify budget.maxDuration"`
 
-	// SessionRotation is the interval after which an eternal goal's root Session is rotated.
-	// Zero disables rotation. InitDefaults defaults SessionRotation to DefaultSessionRotation (24h).
+	// SessionRotation sets the interval before the orchestrator rotates an eternal goal's root session.
+	// Zero disables rotation.
+	// [OrchestratorOptions.InitDefaults] defaults zero to [DefaultSessionRotation].
 	SessionRotation time.Duration `desc:"Interval after which an eternal goal's root session is rotated (0 disables rotation)"`
 
-	// ForgeFor returns the Forge for a repository URL.
-	// If nil or returns an error, push operations in Selecting fail.
+	// ForgeFor selects the [forge.Forge] for a repository URL.
+	// Push and pull request steps fail when ForgeFor is nil or returns an error.
 	ForgeFor func(repoURL string) (forge.Forge, error) `options:"-"`
 
-	// PortalBinder binds an egress policy to a sandbox pod.
-	// Optional: when nil, portal egress policy binding is disabled.
+	// PortalBinder binds an egress policy to each sandbox pod.
+	// When PortalBinder is nil, the orchestrator skips portal egress policy binding.
 	PortalBinder portal.Binder `options:"-"`
 
-	// PolicyFactory generates the egress policy for a sandbox.
-	// Required when PortalBinder is configured.
+	// PolicyFactory builds the egress policy for a sandbox pod.
+	// Callers must set PolicyFactory whenever PortalBinder is non-nil.
 	PolicyFactory portal.PolicyFactory `options:"-"`
 
-	// WorkspaceStorageClass is the StorageClass used for run workspace claims.
-	// When empty, sandboxes use an emptyDir volume for the workspace.
+	// WorkspaceStorageClass names the Kubernetes StorageClass for persistent run workspace claims.
+	// When empty, sandboxes store their workspace on an emptyDir volume.
 	WorkspaceStorageClass string `desc:"StorageClass for run workspace claims (empty to use emptyDir)"`
 
-	// WorkspaceSize is the storage request size for run workspace claims.
-	// When unset, defaults to DefaultWorkspaceSize ("10Gi").
+	// WorkspaceSize specifies the Kubernetes storage request quantity for run workspace claims.
+	// When empty, it defaults to [DefaultWorkspaceSize].
 	WorkspaceSize string `desc:"Storage request size for run workspace claims"`
 }
 
 var _ options.Defaulter = (*OrchestratorOptions)(nil)
 
-// InitDefaults fills every zero-valued field that has a default with its Default* constant.
+// InitDefaults populates zero-valued fields in o with their default values.
 func (o *OrchestratorOptions) InitDefaults() {
 	if o == nil {
 		return
@@ -259,7 +280,7 @@ func (o *OrchestratorOptions) Validate() error {
 	return nil
 }
 
-// Orchestrator reconciles runs in phase Pending and Working using a controller-runtime controller.
+// Orchestrator reconciles active HeroRun custom resources through all non-terminal phases using a controller-runtime controller.
 type Orchestrator struct {
 	store              state.Store
 	harness            *session.Harness
@@ -295,7 +316,7 @@ type Orchestrator struct {
 	managerCtx   context.Context
 }
 
-// ErrRunNotWorking indicates that a message cannot be posted because the run has left the working state.
+// ErrRunNotWorking reports that [Orchestrator.PostMessage] rejected a message because the run or its root session is no longer active.
 var ErrRunNotWorking = errors.New("run is no longer working")
 
 // runState holds in-memory runtime state shared across sessions of an active run.
@@ -306,8 +327,7 @@ type runState struct {
 var _ reconcile.Reconciler = (*Orchestrator)(nil)
 var _ manager.Runnable = (*Orchestrator)(nil)
 
-// NewScheme builds a runtime.Scheme containing client-go types, the HeroRun types,
-// and the agent-sandbox types.
+// NewScheme builds a [runtime.Scheme] that registers core Kubernetes, HeroRun, and agent-sandbox API types.
 func NewScheme() (*runtime.Scheme, error) {
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -322,8 +342,9 @@ func NewScheme() (*runtime.Scheme, error) {
 	return scheme, nil
 }
 
-// NewManager builds a controller-runtime manager from rest.Config with metrics and health
-// endpoints disabled, leader election disabled, and the cache scoped to namespace.
+// NewManager builds a controller-runtime manager using restConfig.
+// It disables metrics, health probes, and leader election.
+// When namespace is non-empty, NewManager scopes the manager cache to namespace.
 func NewManager(restConfig *rest.Config, namespace string) (manager.Manager, error) {
 	scheme, err := NewScheme()
 	if err != nil {
@@ -347,7 +368,7 @@ func NewManager(restConfig *rest.Config, namespace string) (manager.Manager, err
 	})
 }
 
-// NewOrchestrator creates a new run Orchestrator.
+// NewOrchestrator applies runtime defaults to opts, validates opts, and returns a configured [Orchestrator].
 func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 	opts.initRuntimeDefaults()
 	if err := opts.Validate(); err != nil {
@@ -392,7 +413,8 @@ func (o *Orchestrator) deleteRunIndex(name string) {
 	delete(o.runIndex, name)
 }
 
-// RunPageURL returns the public URL for a run's detail page, or empty when PRPublicURL is unset.
+// RunPageURL returns the public URL for run's detail page.
+// It returns an empty string when PRPublicURL is unset or run has no ID.
 func (o *Orchestrator) RunPageURL(repo *state.Repo, run *state.Run) string {
 	if o == nil || o.prPublicURL == "" || run == nil || run.ID == "" {
 		return ""
@@ -400,8 +422,8 @@ func (o *Orchestrator) RunPageURL(repo *state.Repo, run *state.Run) string {
 	return fmt.Sprintf("%s/runs/%s", o.prPublicURL, run.ID)
 }
 
-// Notify enqueues a run for reconciliation.
-// If o is nil, Notify is a no-op.
+// Notify enqueues runID in repo for reconciliation.
+// It does nothing when o is nil.
 func (o *Orchestrator) Notify(repo state.RepoKey, runID string) {
 	if o == nil {
 		return
@@ -428,7 +450,8 @@ func (o *Orchestrator) Notify(repo state.RepoKey, runID string) {
 	}
 }
 
-// SetupWithManager registers the orchestrator with the controller-runtime manager.
+// SetupWithManager registers o as a HeroRun controller and runnable on mgr.
+// The controller watches owned Sandbox and Session resources along with notifications from [Orchestrator.Notify].
 func (o *Orchestrator) SetupWithManager(mgr manager.Manager) error {
 	src := source.TypedChannel[reconcile.Request, reconcile.Request](
 		o.notifyCh,
@@ -452,8 +475,8 @@ func (o *Orchestrator) SetupWithManager(mgr manager.Manager) error {
 	return mgr.Add(o)
 }
 
-// Start implements manager.Runnable. On manager startup it calls Resume,
-// which enqueues all non-terminal runs. It then blocks until ctx is cancelled.
+// Start implements [manager.Runnable].
+// It calls [Orchestrator.Resume] on manager startup and blocks until ctx ends.
 func (o *Orchestrator) Start(ctx context.Context) error {
 	o.managerCtxMu.Lock()
 	o.managerCtx = ctx
@@ -465,8 +488,8 @@ func (o *Orchestrator) Start(ctx context.Context) error {
 	return nil
 }
 
-// Resume inspects existing HeroRuns across the cluster on startup.
-// Non-terminal runs in the kube-apiserver are enqueued for reconciliation.
+// Resume lists HeroRun resources in the orchestrator namespace on startup.
+// It enqueues every non-terminal run for reconciliation.
 func (o *Orchestrator) Resume(ctx context.Context) error {
 	var hrList herorunv1alpha1.HeroRunList
 	if err := o.kubeClient.List(ctx, &hrList, client.InNamespace(o.namespace())); err != nil {
@@ -518,8 +541,8 @@ func (o *Orchestrator) getRunForReconcile(ctx context.Context, req reconcile.Req
 	return run, repo, &hr, nil
 }
 
-// Reconcile loads the run and the repository, dispatches on the phase to
-// runWorkflow.Run, and returns.
+// Reconcile loads the HeroRun and repository for req and advances active runs by one workflow step.
+// It clears in-memory tracking state for runs in a terminal phase.
 func (o *Orchestrator) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	run, repo, hr, err := o.getRunForReconcile(ctx, req)
 	if err != nil {
@@ -920,7 +943,8 @@ func topLevelSessionID(runID string, sessionID string) string {
 	return generateSessionID(runID)
 }
 
-// PostMessage enqueues a user message to be delivered to the session of a run before its next model call.
+// PostMessage creates a SessionMessage resource for the root session of runID.
+// It returns [ErrRunNotWorking] when the run or its root session is no longer active.
 func (o *Orchestrator) PostMessage(ctx context.Context, _ state.RepoKey, runID string, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("message text is required")
@@ -999,10 +1023,9 @@ func (o *Orchestrator) newSessionMessageName(targetName string) (string, error) 
 	return fmt.Sprintf("%s-msg-%016x-%06x-%s", targetName, ts, seq, hex.EncodeToString(suffix[:])), nil
 }
 
-// SandboxOwnerForSession returns the shared SandboxOwner for a HeroRun-owned
-// Session, configured with the run's replacement sandbox options and on-demand
-// workspace and portal preparation. It returns (nil, nil) for standalone
-// sessions with no RunID.
+// SandboxOwnerForSession returns the shared [session.SandboxOwner] for a HeroRun-owned Session.
+// It configures replacement sandbox options and on-demand workspace and portal preparation for that run.
+// It returns nil for standalone sessions with an empty RunID.
 func (o *Orchestrator) SandboxOwnerForSession(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error) {
 	if o == nil || obj == nil || obj.Spec.RunID == "" {
 		return nil, nil
@@ -1236,7 +1259,7 @@ func generateSessionID(runID string) string {
 	return id
 }
 
-// RunningSessions returns the names of non-terminal Session resources currently running for runID.
+// RunningSessions returns the names of non-terminal Session resources belonging to runID.
 func (o *Orchestrator) RunningSessions(runID string) map[string]bool {
 	if o == nil || o.kubeClient == nil || o.harness == nil || runID == "" {
 		return nil
