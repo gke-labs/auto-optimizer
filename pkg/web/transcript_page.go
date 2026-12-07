@@ -29,10 +29,14 @@ import (
 
 // TranscriptPageData contains data for rendering the session transcript page.
 type TranscriptPageData struct {
+	// Detail holds the session summary and full message transcript.
 	Detail sessionapi.SessionDetail
-	Run    *state.Run
-	Full   bool
-	User   string
+	// Run holds the parent run record when the session belongs to a run.
+	Run *state.Run
+	// Full disables message truncation when true.
+	Full bool
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // Summary returns the session summary.
@@ -84,7 +88,8 @@ func runPath(r *state.Run) string {
 	return strings.Join(parts, "/")
 }
 
-// InFlight reports whether a turn is currently in flight or the session is waiting.
+// InFlight reports whether a non-terminal session has an active turn or is
+// waiting so the layout auto-refreshes.
 func (d TranscriptPageData) InFlight() bool {
 	if d.Detail.Summary.IsTerminal() {
 		return false

@@ -27,9 +27,12 @@ import (
 
 // SessionListPageData contains data for rendering the session list page.
 type SessionListPageData struct {
+	// Sessions lists the sessions to display.
 	Sessions []sessionapi.SessionSummary
-	Runs     map[string]*state.Run
-	User     string
+	// Runs maps run IDs to run records for formatting session labels.
+	Runs map[string]*state.Run
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // SessionRunPath returns the structured repo/goal/run path for a session's run, or an empty string.
@@ -53,7 +56,7 @@ func (SessionListPageData) Title() string {
 	return "Sessions"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the session list page does not auto-refresh.
 func (SessionListPageData) InFlight() bool {
 	return false
 }

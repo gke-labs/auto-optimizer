@@ -24,7 +24,9 @@ import (
 
 // ConflictPageData contains data for rendering the 409 Conflict page.
 type ConflictPageData struct {
+	// Name identifies the busy session in the conflict message and back link.
 	Name string
+	// User holds the signed-in user login for the layout header.
 	User string
 }
 
@@ -33,7 +35,7 @@ func (ConflictPageData) Title() string {
 	return "409 Conflict"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the conflict page does not auto-refresh.
 func (ConflictPageData) InFlight() bool {
 	return false
 }
