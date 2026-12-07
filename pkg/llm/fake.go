@@ -22,37 +22,41 @@ import (
 	"strings"
 )
 
-// ChatClient is implemented by chat completion backends: the real
-// OpenAI-compatible Client, or a fake for testing.
+// ChatClient sends chat completion requests to a language model backend.
+// [Client] talks to a real OpenAI-compatible API, while [ElizaClient] and
+// [ScriptClient] provide deterministic fakes for tests.
 type ChatClient interface {
+	// CreateChatCompletion executes one chat completion turn for req.
 	CreateChatCompletion(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error)
 }
 
 var _ ChatClient = &Client{}
 var _ ChatClient = &ElizaClient{}
 
-// FakeModelEliza is the model name that selects the built-in fake LLM
-// instead of a real API. Use it (e.g. OPENAI_MODEL=fake-eliza) in tests and
-// demos that should not depend on LLM availability or an API key.
+// FakeModelEliza selects [ElizaClient] in [NewFromEnv] instead of a live API.
+// Use it in tests and demos that run without network access or API keys.
 const FakeModelEliza = "fake-eliza"
 
-// ElizaClient is a fake ChatClient for testing the agent plumbing without a
-// real LLM. Like its namesake, it answers every message with a question
-// reflecting the user's words back:
+// ElizaClient is a deterministic fake [ChatClient] that tests the agent loop
+// without calling a real model.
+// It echoes the latest user message as a reflective question so tests can
+// verify basic conversation turns.
 //
-//	"What is the capital of France?" =>
-//	"What do you think it means when you say 'What is the capital of France?'?"
-//
-// It is deterministic. It knows one trick beyond conversation, so that the
-// tool execution path can be tested end to end: a message of the form
-// "run: <command>" makes it request a run_command tool call, and it reports
-// the tool's result on the next iteration.
+// To exercise tool execution, ElizaClient recognizes two triggers in the
+// conversation.
+// A user message prefixed with "run:" causes it to call run_command with the
+// trailing command.
+// Any message containing "read the readme" causes it to request the read tool
+// for /workspace/repo/README.md, or fall back to run_command when read is
+// unavailable.
+// After a tool result arrives, ElizaClient reports the tool output as plain
+// text.
 type ElizaClient struct{}
 
 // runPrefix triggers ElizaClient's run_command tool call.
 const runPrefix = "run:"
 
-// CreateChatCompletion implements ChatClient.
+// CreateChatCompletion produces a deterministic reply or tool call for req.
 func (c *ElizaClient) CreateChatCompletion(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
 	reply := "How does that make you feel?"
 

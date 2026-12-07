@@ -24,8 +24,8 @@ import (
 	"sync"
 )
 
-// FakeModelScript is the model name that selects the scripted fake LLM
-// which replays a fixed sequence of tool calls and replies.
+// FakeModelScript selects [ScriptClient] in [NewFromEnv] to replay a scripted
+// sequence of model turns in tests.
 const FakeModelScript = "fake-script"
 
 type scriptStep struct {
@@ -34,8 +34,9 @@ type scriptStep struct {
 	Args json.RawMessage `json:"args,omitempty"`
 }
 
-// ScriptClient is a fake ChatClient that replays a fixed sequence of steps.
-// Each step is either an assistant text reply or a tool call.
+// ScriptClient is a fake [ChatClient] that replays a fixed sequence of
+// assistant replies and tool calls.
+// It is safe for concurrent use by multiple goroutines.
 type ScriptClient struct {
 	mu     sync.Mutex
 	steps  []scriptStep
@@ -45,7 +46,12 @@ type ScriptClient struct {
 
 var _ ChatClient = &ScriptClient{}
 
-// NewScriptClient parses a JSON array of steps and returns a ScriptClient.
+// NewScriptClient parses a JSON array of script steps and returns a
+// [ScriptClient].
+// Each step object must specify either a "text" reply or a "tool" name with an
+// optional JSON object in "args".
+// It returns an error when data is empty, invalid JSON, or violates those step
+// rules.
 func NewScriptClient(data []byte) (*ScriptClient, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("llm: script cannot be empty")
@@ -82,9 +88,11 @@ func NewScriptClient(data []byte) (*ScriptClient, error) {
 	return &ScriptClient{steps: steps}, nil
 }
 
-// NewScriptClientFromEnv returns a ScriptClient configured from the environment.
-// It reads the JSON script from AO_FAKE_SCRIPT or, if that is empty, from the file
-// named by AO_FAKE_SCRIPT_FILE.
+// NewScriptClientFromEnv builds a [ScriptClient] from environment variables.
+// It reads inline JSON from AO_FAKE_SCRIPT first, or loads the file path in
+// AO_FAKE_SCRIPT_FILE when AO_FAKE_SCRIPT is empty.
+// It returns an error when both variables are unset or the script fails to
+// load.
 func NewScriptClientFromEnv() (*ScriptClient, error) {
 	if s := os.Getenv("AO_FAKE_SCRIPT"); s != "" {
 		return NewScriptClient([]byte(s))
@@ -99,7 +107,10 @@ func NewScriptClientFromEnv() (*ScriptClient, error) {
 	return nil, fmt.Errorf("llm: AO_FAKE_SCRIPT or AO_FAKE_SCRIPT_FILE is required for %s", FakeModelScript)
 }
 
-// CreateChatCompletion implements ChatClient.
+// CreateChatCompletion returns the next scripted reply or tool call and
+// advances the script cursor.
+// After all steps finish, every subsequent call returns a plain-text
+// "Script finished." response.
 func (c *ScriptClient) CreateChatCompletion(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
