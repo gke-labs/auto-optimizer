@@ -26,14 +26,18 @@ import (
 
 // RepoEntry pairs a repository record with its goal count.
 type RepoEntry struct {
-	Repo      *state.Repo
+	// Repo holds the registered repository record.
+	Repo *state.Repo
+	// GoalCount counts the goals synced for Repo.
 	GoalCount int
 }
 
 // ReposPageData contains data for rendering the repositories page.
 type ReposPageData struct {
+	// Repos lists the registered repositories to display.
 	Repos []RepoEntry
-	User  string
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // Title returns the page title for the layout header.
@@ -41,7 +45,7 @@ func (ReposPageData) Title() string {
 	return "Repositories"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the repositories page does not auto-refresh.
 func (ReposPageData) InFlight() bool {
 	return false
 }

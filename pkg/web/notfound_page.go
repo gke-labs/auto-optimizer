@@ -24,8 +24,10 @@ import (
 
 // NotFoundPageData contains data for rendering the 404 Not Found page.
 type NotFoundPageData struct {
+	// Message describes the missing resource for the reader.
 	Message string
-	User    string
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
 // Title returns the page title for the layout header.
@@ -33,7 +35,7 @@ func (NotFoundPageData) Title() string {
 	return "404 Not Found"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the not-found page does not auto-refresh.
 func (NotFoundPageData) InFlight() bool {
 	return false
 }

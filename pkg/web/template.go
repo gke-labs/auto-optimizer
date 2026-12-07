@@ -42,12 +42,13 @@ var templateFuncs = template.FuncMap{
 
 type csrfContextKey struct{}
 
-// WithCSRFToken returns a copy of parent context carrying the CSRF token.
+// WithCSRFToken returns a copy of parent carrying token for template rendering.
 func WithCSRFToken(parent context.Context, token string) context.Context {
 	return context.WithValue(parent, csrfContextKey{}, token)
 }
 
-// CSRFTokenFromContext returns the CSRF token stored in ctx, if present.
+// CSRFTokenFromContext returns the CSRF token stored in ctx, or an empty string
+// when absent.
 func CSRFTokenFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""

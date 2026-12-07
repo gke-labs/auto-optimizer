@@ -26,19 +26,26 @@ import (
 
 // GoalEntry pairs a goal record with the phase of its latest run.
 type GoalEntry struct {
-	Record      *state.GoalRecord
+	// Record holds the synced goal metadata.
+	Record *state.GoalRecord
+	// LatestPhase holds the lifecycle phase of the goal's latest run.
 	LatestPhase state.RunPhase
 }
 
 // RepoPageData contains data for rendering the repository detail page.
 type RepoPageData struct {
-	Repo       *state.Repo
-	Goals      []GoalEntry
+	// Repo holds the repository record for this page.
+	Repo *state.Repo
+	// Goals lists the goals configured in Repo with their latest run phases.
+	Goals []GoalEntry
+	// RecentRuns lists recent runs for Repo in display order.
 	RecentRuns []*state.Run
-	User       string
+	// User holds the signed-in user login for the layout header.
+	User string
 }
 
-// Title returns the page title for the layout header.
+// Title returns the repository key for the layout header, or "Repository" when
+// Repo is nil.
 func (d RepoPageData) Title() string {
 	if d.Repo != nil {
 		return d.Repo.Key().String()
@@ -46,7 +53,7 @@ func (d RepoPageData) Title() string {
 	return "Repository"
 }
 
-// InFlight reports whether an operation is in flight.
+// InFlight returns false because the repository page does not auto-refresh.
 func (RepoPageData) InFlight() bool {
 	return false
 }
