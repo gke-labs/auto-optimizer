@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package auth provides session management and authentication middleware for the web UI.
+// Package auth implements cookie-based session management, cross-site request
+// forgery protection, and GitHub OAuth authentication for the web UI.
+//
+// Sessions carry an HMAC-SHA256 signature so the server verifies cookies
+// without storing server-side session state. Call [NewMiddleware] to require a
+// valid session on HTTP routes, or call [NewGitHubHandler] to serve the GitHub
+// OAuth login, callback, and logout endpoints alongside that middleware.
 package auth
 
 import (
@@ -38,33 +44,47 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
-// CookieName is the name of the session cookie used by ao.
+// CookieName names the HTTP cookie that stores the encoded [Session] token.
 const CookieName = "session_id"
 
-// MinKeyLength is the minimum byte length required for session signing keys.
+// MinKeyLength is the minimum byte length for a session signing key.
+// Keys shorter than 32 bytes weaken HMAC-SHA256 authentication and fail
+// validation with [ErrKeyTooShort].
 const MinKeyLength = 32
 
 var (
-	// ErrKeyTooShort is returned when a session signing key is shorter than MinKeyLength.
+	// ErrKeyTooShort indicates that a session signing key is shorter than
+	// [MinKeyLength] bytes.
 	ErrKeyTooShort = errors.New("session key must be at least 32 bytes")
-	// ErrInvalidSignature is returned when the session HMAC does not match.
+
+	// ErrInvalidSignature indicates that a session token's HMAC-SHA256
+	// signature does not match its payload.
 	ErrInvalidSignature = errors.New("invalid signature")
-	// ErrMalformedSession is returned when the cookie value or payload cannot be parsed.
+
+	// ErrMalformedSession indicates that [Decode] cannot parse a session
+	// token, its JSON payload, or its required login field.
 	ErrMalformedSession = errors.New("malformed session")
-	// ErrExpiredSession is returned when the session expiration time has passed.
+
+	// ErrExpiredSession indicates that a session has reached or passed its
+	// expiration timestamp.
 	ErrExpiredSession = errors.New("session expired")
 )
 
 type userContextKey struct{}
 
-// Session represents an authenticated user's session.
+// Session holds the authenticated user identity and expiration time stored in a
+// signed session cookie.
 type Session struct {
-	Login   string    `json:"login"`
+	// Login is the authenticated user's login name.
+	Login string `json:"login"`
+
+	// Expires is the timestamp at which the session becomes invalid.
 	Expires time.Time `json:"expires"`
 }
 
-// Encode serializes the session as a JSON payload and an HMAC-SHA256 signature,
-// both encoded with base64url and separated by a period.
+// Encode serializes s as a base64url JSON payload followed by a period and a
+// base64url HMAC-SHA256 signature.
+// It returns [ErrKeyTooShort] when key is shorter than [MinKeyLength] bytes.
 func (s Session) Encode(key []byte) (string, error) {
 	if len(key) < MinKeyLength {
 		return "", ErrKeyTooShort
@@ -79,8 +99,11 @@ func (s Session) Encode(key []byte) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// Decode parses and verifies a session token against key and now.
-// It rejects keys shorter than MinKeyLength, bad signatures, malformed values, and expired sessions.
+// Decode parses value and verifies its HMAC-SHA256 signature and expiration
+// against key and now.
+// It returns [ErrKeyTooShort] for short keys, [ErrMalformedSession] for
+// unparseable tokens or empty logins, [ErrInvalidSignature] when verification
+// fails, and [ErrExpiredSession] when now is at or after the expiration time.
 func Decode(key []byte, value string, now time.Time) (Session, error) {
 	if len(key) < MinKeyLength {
 		return Session{}, ErrKeyTooShort
@@ -124,18 +147,16 @@ func Decode(key []byte, value string, now time.Time) (Session, error) {
 	return sess, nil
 }
 
-// CSRFToken derives an anti-forgery token from the session cookie value and session signing key.
-// The token is not the session key. It is an HMAC-SHA256 of the session_id cookie value,
-// keyed with the session signing key and prefixed with a domain-separation label.
+// CSRFToken derives a hex-encoded anti-forgery token from sessionValue and key.
+// It returns an empty string when sessionValue or key is empty.
 //
-// This scheme is safe against CSRF attacks. A page on another site cannot read the
-// session_id cookie, and it does not know the key, so it cannot compute the token.
-// The token does not reveal the key, because HMAC is one-way. The token is bound to one session,
-// so a token from one session does not work in another.
-//
-// This is the HMAC-based token pattern (also called the signed double-submit pattern) from the
-// OWASP Cross-Site Request Forgery Prevention Cheat Sheet, used so that the server keeps no
-// per-session token state.
+// CSRFToken computes an HMAC-SHA256 over a domain-separation prefix and
+// sessionValue using key. This OWASP signed double-submit pattern lets the
+// server verify form submissions without storing per-session token state.
+// Cross-site pages cannot read the [CookieName] cookie or learn key, so they
+// cannot forge a valid token.
+// Because HMAC is one-way and incorporates sessionValue, a token neither
+// reveals key nor transfers to another session.
 func CSRFToken(sessionValue string, key []byte) string {
 	if sessionValue == "" || len(key) == 0 {
 		return ""
@@ -146,7 +167,9 @@ func CSRFToken(sessionValue string, key []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// UserFromContext returns the authenticated user's login from ctx, if present.
+// UserFromContext extracts the authenticated user's login name stored in ctx by
+// [WithUser].
+// It reports false when ctx is nil or holds no non-empty login.
 func UserFromContext(ctx context.Context) (string, bool) {
 	if ctx == nil {
 		return "", false
@@ -155,17 +178,24 @@ func UserFromContext(ctx context.Context) (string, bool) {
 	return u, ok && u != ""
 }
 
-// WithUser returns a copy of parent context with the user login stored.
+// WithUser returns a copy of parent that carries login for retrieval by
+// [UserFromContext].
 func WithUser(parent context.Context, login string) context.Context {
 	return context.WithValue(parent, userContextKey{}, login)
 }
 
-// NewMiddleware returns an HTTP handler that enforces valid session cookies.
-// It returns an error if key is shorter than MinKeyLength.
-// With a valid session, the user login is injected into the request context.
-// Without one, GET requests accepting HTML are redirected to /login?next=<path>,
-// while other requests are answered with 401 Unauthorized.
-// Open paths (/healthz, /static/, /login, /auth/) pass through without a session.
+// NewMiddleware wraps next in an [http.Handler] that requires a valid
+// [CookieName] session cookie signed with key.
+// It returns [ErrKeyTooShort] when key is shorter than [MinKeyLength] bytes.
+// When now is nil, the handler reads the clock from [time.Now].
+// When next is nil, the handler delegates to [http.NotFoundHandler].
+//
+// For authenticated requests, the handler stores the session login in the
+// request context via [WithUser] before invoking next. For unauthenticated
+// requests, the handler passes /healthz, /static/, /login, and /auth/ paths
+// straight through to next. It redirects other HTML GET requests to /login with
+// a next query parameter and rejects all remaining requests with HTTP 401
+// Unauthorized.
 func NewMiddleware(key []byte, now func() time.Time, next http.Handler) (http.Handler, error) {
 	if len(key) < MinKeyLength {
 		return nil, ErrKeyTooShort
@@ -226,8 +256,9 @@ func acceptsHTML(r *http.Request) bool {
 	return false
 }
 
-// SetSessionCookie writes the session cookie with HttpOnly, SameSite=Lax, Path=/,
-// and Secure set unconditionally.
+// SetSessionCookie writes the [CookieName] cookie with value to w.
+// It unconditionally sets Path=/, HttpOnly, SameSite=Lax, and Secure to protect
+// the session token from script access and cross-site transmission.
 func SetSessionCookie(w http.ResponseWriter, value string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
@@ -239,8 +270,10 @@ func SetSessionCookie(w http.ResponseWriter, value string) {
 	})
 }
 
-// ClearSessionCookie clears the session cookie with HttpOnly, SameSite=Lax, Path=/,
-// and Secure set unconditionally.
+// ClearSessionCookie expires the [CookieName] cookie on w so the browser
+// deletes it.
+// It sets the same Path=/, HttpOnly, SameSite=Lax, and Secure attributes as
+// [SetSessionCookie] so browsers match and remove the existing cookie.
 func ClearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
@@ -254,28 +287,56 @@ func ClearSessionCookie(w http.ResponseWriter) {
 	})
 }
 
-// SessionDuration is the lifetime of an authenticated web session.
+// SessionDuration is the validity lifetime of an authenticated web session
+// issued by [NewGitHubHandler].
 const SessionDuration = 24 * time.Hour
 
-// OAuth cookie names.
+// These constants name the short-lived cookies that track a GitHub OAuth login.
 const (
-	// OAuthStateCookieName is the cookie name for the OAuth CSRF state parameter.
+	// OAuthStateCookieName names the cookie that stores the random OAuth state
+	// token to prevent login cross-site request forgery.
 	OAuthStateCookieName = "ao_oauth_state"
-	// OAuthNextCookieName is the cookie name for preserving the post-login destination path.
+
+	// OAuthNextCookieName names the cookie that preserves the post-login
+	// destination path across the GitHub OAuth redirect.
 	OAuthNextCookieName = "ao_oauth_next"
 )
 
 // GitHubOptions configures GitHub OAuth authentication for the web UI.
 type GitHubOptions struct {
-	ClientID     string
+	// ClientID is the GitHub OAuth application client ID.
+	ClientID string
+
+	// ClientSecret is the GitHub OAuth application client secret.
+	// Callers populate it from the AO_GITHUB_CLIENT_SECRET environment
+	// variable rather than a CLI flag to avoid exposing secrets in process
+	// arguments.
 	ClientSecret string
-	PublicURL    string
+
+	// PublicURL is the external base URL of the web UI for constructing the
+	// OAuth callback URI.
+	// Non-local hosts require the https scheme, while localhost, 127.0.0.1,
+	// and ::1 also allow http.
+	PublicURL string
+
+	// AllowedUsers lists GitHub usernames that may sign in to the web UI.
+	// Matching is case-insensitive.
 	AllowedUsers []string
-	BaseURL      string
-	APIURL       string
+
+	// BaseURL is the GitHub web base URL that hosts the OAuth authorize and
+	// access-token endpoints.
+	// It defaults to https://github.com.
+	BaseURL string
+
+	// APIURL is the GitHub REST API base URL that serves the authenticated
+	// user endpoint.
+	// It defaults to https://api.github.com.
+	APIURL string
 }
 
-// InitDefaults fills zero-valued fields with defaults and environment variables.
+// InitDefaults populates empty fields on o from AO_GITHUB_* environment
+// variables and falls back to GitHub public URLs for BaseURL and APIURL.
+// It leaves already-populated fields unchanged and is a no-op when o is nil.
 func (o *GitHubOptions) InitDefaults() {
 	if o == nil {
 		return
@@ -311,7 +372,9 @@ func (o *GitHubOptions) InitDefaults() {
 	}
 }
 
-// AddFlags binds GitHub OAuth configuration flags to fs.
+// AddFlags calls [GitHubOptions.InitDefaults] and registers GitHub OAuth
+// configuration flags on fs.
+// It omits ClientSecret so secrets stay out of command-line arguments.
 func (o *GitHubOptions) AddFlags(fs *pflag.FlagSet) {
 	o.InitDefaults()
 	fs.StringVar(&o.ClientID, "github-client-id", o.ClientID, "GitHub OAuth client ID")
@@ -320,7 +383,10 @@ func (o *GitHubOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.APIURL, "github-api-url", o.APIURL, "GitHub API base URL")
 }
 
-// Validate reports any invalid or missing configuration in o.
+// Validate verifies that o has a client ID, client secret, at least one allowed
+// user, and valid public, base, and API URLs.
+// It requires https for PublicURL unless the host is localhost, 127.0.0.1, or
+// ::1.
 func (o *GitHubOptions) Validate() error {
 	if o == nil {
 		return errors.New("github options are required")
@@ -365,8 +431,16 @@ func (o *GitHubOptions) Validate() error {
 	return nil
 }
 
-// NewGitHubHandler returns an HTTP handler that serves GitHub OAuth routes (/login, /auth/github/callback, and /logout)
-// and delegates all other requests to next wrapped in NewMiddleware.
+// NewGitHubHandler returns an [http.Handler] that serves the GitHub OAuth
+// /login, /auth/github/callback, and /logout endpoints and delegates all other
+// requests to next wrapped in [NewMiddleware].
+// It validates opts and key before returning the handler.
+//
+// GET /login redirects the browser to GitHub with a random state cookie.
+// GET /auth/github/callback exchanges the authorization code, checks that the
+// GitHub login appears in opts.AllowedUsers, and sets a signed session cookie
+// valid for [SessionDuration]. POST /logout requires a valid [CSRFToken] in
+// the csrf form field before clearing the session cookie.
 func NewGitHubHandler(opts GitHubOptions, key []byte, now func() time.Time, next http.Handler) (http.Handler, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
