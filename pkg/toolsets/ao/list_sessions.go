@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -27,30 +26,32 @@ import (
 
 var _ tools.Tool = &ListSessionsTool{}
 
-// SessionInfo describes a session of a run.
+// SessionInfo describes one session belonging to a run.
 type SessionInfo struct {
-	Name   string `json:"name"`
+	// Name is the unique name of the session.
+	Name string `json:"name"`
+	// Parent is the parent session name. It is empty for the root session.
 	Parent string `json:"parent,omitempty"`
-	State  string `json:"state"`
+	// State reports whether the session is running or stopped.
+	State string `json:"state"`
 }
 
-// SessionLister is the callback invoked to list sessions of the calling run.
+// SessionLister lists all sessions belonging to the calling run.
 type SessionLister func(ctx context.Context) ([]SessionInfo, error)
 
-// ListSessionsTool is a control-plane tool that lists the sessions of the
-// calling run.
+// ListSessionsTool lists the sessions that belong to the calling run.
 type ListSessionsTool struct {
 	lister SessionLister
 }
 
-// NewListSessionsTool returns a new ListSessionsTool instance.
+// NewListSessionsTool returns a ListSessionsTool that queries lister.
 func NewListSessionsTool(lister SessionLister) *ListSessionsTool {
 	return &ListSessionsTool{
 		lister: lister,
 	}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the list_sessions tool.
 func (t *ListSessionsTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -65,7 +66,8 @@ func (t *ListSessionsTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool.
+// Run calls the configured SessionLister and returns the sessions as indented
+// JSON. It returns an error when the session belongs to no run.
 func (t *ListSessionsTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	if t.lister == nil {
 		return llm.Message{}, errors.New("cannot call list_sessions: session belongs to no run")

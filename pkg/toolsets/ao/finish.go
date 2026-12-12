@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ao provides control-plane tools for auto-optimizer sessions.
 package ao
 
 import (
@@ -25,18 +24,19 @@ import (
 
 var _ tools.Tool = &FinishTool{}
 
-// FinishTool is a run-scoped tool that signals the session has finished
-// and records a summary of the work done for repository maintainers.
+// FinishTool signals that the calling session has completed its work and
+// records a summary for repository maintainers.
 type FinishTool struct {
+	// Summary describes the completed work and current status for maintainers.
 	Summary string `json:"summary"`
 }
 
-// NewFinishTool returns a new FinishTool instance.
+// NewFinishTool returns a FinishTool that ends a session with a summary.
 func NewFinishTool() *FinishTool {
 	return &FinishTool{}
 }
 
-// Schema implements tools.Tool.
+// Schema returns the LLM tool definition for the finish tool.
 func (t *FinishTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -57,8 +57,8 @@ func (t *FinishTool) Schema() llm.Tool {
 	}
 }
 
-// Run implements tools.Tool. It captures the summary and returns
-// session.ErrSessionFinished to signal the harness to end the session.
+// Run records Summary and returns session.ErrSessionFinished so the harness
+// ends the session. It substitutes a default message when Summary is empty.
 func (t *FinishTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
 	content := t.Summary
 	if content == "" {
