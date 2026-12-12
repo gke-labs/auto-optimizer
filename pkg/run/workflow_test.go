@@ -28,8 +28,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	k8stesting "k8s.io/client-go/testing"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,9 +40,11 @@ import (
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/goals"
+	"github.com/gke-labs/auto-optimizer/pkg/llm"
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
+	"github.com/gke-labs/auto-optimizer/pkg/toolsets/ao"
 )
 
 func TestRunWorkflow_Pending_Success(t *testing.T) {
@@ -3013,4 +3017,360 @@ func TestRunWorkflow_EternalSessionRotation(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestOrchestrator_OpenPullRequestForSession(t *testing.T) {
+	ctx := t.Context()
+	store := state.NewFileStore(t.TempDir())
+	remoteURL, bare, _, baseSHA, tipSHA, packBytes := createTestRemoteAndPackfile(t)
+	repoKey, err := state.ParseRepoURL(remoteURL)
+	if err != nil {
+		t.Fatalf("ParseRepoURL: %v", err)
+	}
+	repo := &state.Repo{
+		URL:           remoteURL,
+		Host:          repoKey.Host,
+		Owner:         repoKey.Owner,
+		Name:          repoKey.Name,
+		DefaultBranch: "main",
+	}
+	if err := store.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+
+	const verifyCmd = "go test ./..."
+	var verifyExitCode int32 = 1
+	procSrv := &scriptedExportServer{
+		commands: map[string]string{
+			"git -C /workspace/repo status --porcelain=v2 -z --untracked-files=all": "",
+			"git -C /workspace/repo diff --name-only -z " + baseSHA + " HEAD":       "feat.txt\x00",
+			"git -C /workspace/repo rev-parse --verify HEAD^{commit}":               tipSHA + "\n",
+			"git -C /workspace/repo rev-list --objects " + baseSHA + "..HEAD":       tipSHA + "\n",
+		},
+		startHandlers: map[string]func(stream processv1.ProcessService_StartServer) error{
+			"sh -c cd '/workspace/repo' && " + verifyCmd: func(stream processv1.ProcessService_StartServer) error {
+				_ = stream.Send(&processv1.StartResponse{Event: &processv1.StartResponse_Init{Init: &processv1.InitEvent{ProcessId: 42}}})
+				if verifyExitCode != 0 {
+					_ = stream.Send(&processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: []byte("FAIL TestInline\n")}})
+				}
+				return stream.Send(&processv1.StartResponse{Event: &processv1.StartResponse_Exit{Exit: &processv1.ExitEvent{ExitCode: verifyExitCode}}})
+			},
+		},
+		pack: packBytes,
+	}
+	harness, agentsCS, _ := setupTestHarnessWithLLM(t, procSrv, nil)
+	scheme, err := NewScheme()
+	if err != nil {
+		t.Fatalf("NewScheme: %v", err)
+	}
+
+	runID := "20261201T120000Z-inlinepr"
+	sbName := sandboxNameForRun(runID)
+	if _, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).Create(ctx, &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: sbName, Namespace: harness.Namespace()},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating sandbox: %v", err)
+	}
+
+	run := &state.Run{
+		ID:          runID,
+		Repo:        repo.Key(),
+		GoalName:    "export-goal",
+		Goal:        &goals.Goal{Name: "export-goal", Verify: verifyCmd},
+		Phase:       state.PhaseWorking,
+		BaseCommit:  baseSHA,
+		SandboxName: sbName,
+	}
+	hr := HeroRunFromRun(run)
+	hr.Namespace = harness.Namespace()
+	hr.Spec.Repository = repo.URL
+	fakeClient := newTestFakeClientBuilder(scheme).WithObjects(hr).Build()
+	fakeForge := forge.NewFake()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	orch := newTestOrchestrator(t, OrchestratorOptions{
+		Store:       store,
+		Harness:     harness,
+		KubeClient:  fakeClient,
+		Clock:       func() time.Time { return now },
+		PRPublicURL: "https://ao.example.com",
+		ForgeFor:    func(string) (forge.Forge, error) { return fakeForge, nil },
+	})
+	sessObj := &herorunv1alpha1.Session{
+		ObjectMeta: metav1.ObjectMeta{Name: generateSessionID(runID), Namespace: harness.Namespace()},
+		Spec:       herorunv1alpha1.SessionSpec{RunID: runID, HeroRunName: hr.Name, SandboxName: sbName},
+	}
+
+	// Verify failure returns a tool error with output tail and leaves HeroRun PRURL empty.
+	_, err = orch.OpenPullRequestForSession(ctx, sessObj, ao.OpenPullRequestRequest{Title: "Add feat", Body: "Adds feat."})
+	if err == nil || !strings.Contains(err.Error(), "FAIL TestInline") {
+		t.Fatalf("verify failure err = %v, want error containing 'FAIL TestInline'", err)
+	}
+	if gotRun, err := GetRun(ctx, fakeClient, harness.Namespace(), runID); err != nil || gotRun.PRURL != "" {
+		t.Fatalf("after verify failure gotRun.PRURL = %q (err=%v), want empty", gotRun.PRURL, err)
+	}
+
+	// After fixing verify, inline PR creation pushes branch, opens PR, records HeroRun status, and emits events.
+	verifyExitCode = 0
+	res, err := orch.OpenPullRequestForSession(ctx, sessObj, ao.OpenPullRequestRequest{Title: "Add feat", Body: "Adds feat cleanly."})
+	if err != nil {
+		t.Fatalf("OpenPullRequestForSession: %v", err)
+	}
+	wantBranch := "auto-optimizer/export-goal/" + runID
+	if res.Number != 1 || res.URL == "" || res.Branch != wantBranch || res.Reused {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	if ref, err := bare.Reference(plumbing.NewBranchReferenceName(wantBranch), true); err != nil || ref.Hash().String() != tipSHA {
+		t.Errorf("remote branch ref = %v (err=%v), want tip %s", ref, err, tipSHA)
+	}
+	prs := fakeForge.PullRequests(repo.URL)
+	if len(prs) != 1 || prs[0].URL != res.URL || !strings.Contains(prs[0].Body, "Run ID: "+runID) || !strings.Contains(prs[0].Body, "Adds feat cleanly.") {
+		t.Errorf("unexpected opened PRs: %+v", prs)
+	}
+
+	gotRun, err := GetRun(ctx, fakeClient, harness.Namespace(), runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if gotRun.Phase != state.PhaseWorking || gotRun.Branch != wantBranch || gotRun.PRURL != res.URL || gotRun.PRTitle != "Add feat" || gotRun.PRBody != "Adds feat cleanly." {
+		t.Errorf("gotRun = %+v, want Working with Branch/PRURL/PRTitle/PRBody recorded", gotRun)
+	}
+
+	events, err := store.ReadEvents(ctx, repo.Key(), runID)
+	if err != nil {
+		t.Fatalf("ReadEvents: %v", err)
+	}
+	var kinds []string
+	for _, ev := range events {
+		kinds = append(kinds, ev.Kind)
+	}
+	for _, want := range []string{"verify_failed", "verify_passed", "commits_exported", "branch_pushed", "pull_request_opened"} {
+		if !strings.Contains(strings.Join(kinds, ","), want) {
+			t.Errorf("events %v missing %q", kinds, want)
+		}
+	}
+
+	// Reusing an existing open PR preserves the already-recorded PRTitle/PRBody,
+	// and persisting works even if the caller's context was just canceled.
+	wf := newRunWorkflow(orch, repo, gotRun, hr)
+	wf.run.PRTitle = "Different title on reuse"
+	wf.run.PRBody = "Different body on reuse"
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := wf.persistPublishedPR(canceledCtx, true); err != nil {
+		t.Fatalf("persistPublishedPR(reused, canceledCtx): %v", err)
+	}
+	reusedRun, err := GetRun(ctx, fakeClient, harness.Namespace(), runID)
+	if err != nil {
+		t.Fatalf("GetRun after reuse: %v", err)
+	}
+	if reusedRun.PRTitle != "Add feat" || reusedRun.PRBody != "Adds feat cleanly." || reusedRun.PRURL != res.URL {
+		t.Errorf("after reuse got PRTitle=%q PRBody=%q PRURL=%q, want original title/body/url", reusedRun.PRTitle, reusedRun.PRBody, reusedRun.PRURL)
+	}
+}
+
+type dieOnceProcessServer struct {
+	processv1.UnimplementedProcessServiceServer
+	onFirst func()
+	calls   int
+}
+
+func (s *dieOnceProcessServer) Execute(_ context.Context, _ *processv1.ExecuteRequest) (*processv1.ExecuteResponse, error) {
+	s.calls++
+	if s.calls == 1 {
+		if s.onFirst != nil {
+			s.onFirst()
+		}
+		return nil, status.Error(codes.Unavailable, "sandbox died")
+	}
+	return &processv1.ExecuteResponse{ExitCode: 0}, nil
+}
+
+type retryOpenPRLLM struct {
+	calls        int
+	toolResponse string
+}
+
+func (l *retryOpenPRLLM) CreateChatCompletion(_ context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+	l.calls++
+	if l.calls == 1 {
+		return &llm.ChatCompletionResponse{
+			Choices: []llm.Choice{{
+				Message: llm.Message{
+					Role: "assistant",
+					ToolCalls: []llm.ToolCall{{
+						ID:   "call-pr-retry",
+						Type: "function",
+						Function: llm.FunctionCall{
+							Name:      "open_pull_request",
+							Arguments: `{"title":"Fix race","body":"Details."}`,
+						},
+					}},
+				},
+				FinishReason: "tool_calls",
+			}},
+		}, nil
+	}
+	for _, m := range req.Messages {
+		if m.Role == "tool" && m.ToolCallID == "call-pr-retry" && m.Content != nil {
+			l.toolResponse = *m.Content
+		}
+	}
+	done := "Done."
+	return &llm.ChatCompletionResponse{
+		Choices: []llm.Choice{{
+			Message:      llm.Message{Role: "assistant", Content: &done},
+			FinishReason: "stop",
+		}},
+	}, nil
+}
+
+type nopTurnEvents struct{}
+
+func (nopTurnEvents) AssistantMessage(context.Context, string)                    {}
+func (nopTurnEvents) ApproveToolCall(context.Context, llm.ToolCall) (bool, error) { return true, nil }
+func (nopTurnEvents) ToolCallStarted(context.Context, llm.ToolCall)               {}
+func (nopTurnEvents) ToolCallFinished(context.Context, llm.ToolCall, error)       {}
+func (nopTurnEvents) MessageAppended(context.Context, llm.Message)                {}
+
+func TestOpenPullRequestTool_SandboxReplacementRetry(t *testing.T) {
+	ctx := t.Context()
+	const (
+		repoURL = "https://github.com/gke-labs/test-repo"
+		branch  = "auto-optimizer/goal/run-retry"
+		sbName  = "run-retry-sb"
+	)
+
+	procSrv := &dieOnceProcessServer{}
+	llmClient := &retryOpenPRLLM{}
+	baseHarness, agentsCS, _ := setupTestHarnessWithLLM(t, procSrv, llmClient)
+	agentsCS.PrependReactor("create", "sandboxes", func(action k8stesting.Action) (bool, apiruntime.Object, error) {
+		sb := action.(k8stesting.CreateAction).GetObject().(*sandboxv1beta1.Sandbox).DeepCopy()
+		sb.Status.Conditions = []metav1.Condition{{
+			Type:   string(sandboxv1beta1.SandboxConditionReady),
+			Status: metav1.ConditionTrue,
+		}}
+		sb.UID = types.UID("uid-" + sb.Name)
+		_ = agentsCS.Tracker().Create(action.GetResource(), sb, action.GetNamespace())
+		return true, sb, nil
+	})
+	procSrv.onFirst = func() {
+		_ = agentsCS.AgentsV1beta1().Sandboxes(baseHarness.Namespace()).Delete(ctx, sbName, metav1.DeleteOptions{})
+	}
+
+	var gotReq ao.OpenPullRequestRequest
+	var openerCalls int
+	prTool := ao.NewOpenPullRequestTool(ao.OpenPullRequestExpectation{
+		Repository: repoURL,
+		Branch:     branch,
+	}).WithOpener(func(_ context.Context, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
+		openerCalls++
+		gotReq = req
+		return &ao.OpenPullRequestResult{
+			Number: 42,
+			URL:    "https://github.com/gke-labs/test-repo/pull/42",
+			Branch: req.Branch,
+		}, nil
+	})
+	harness := baseHarness.WithExtraTools(prTool)
+
+	sessStore := session.NewFileStore(t.TempDir())
+	sess, err := harness.NewSession(ctx, sessStore, "sessretrypr", session.Metadata{CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	owner := session.NewSandboxOwner(harness)
+	owner.SetCreateSandboxOptions(session.CreateSandboxOptions{Name: sbName})
+	sess.SetSandboxOwner(owner)
+	if _, err := owner.EnsureSandbox(ctx); err != nil {
+		t.Fatalf("EnsureSandbox: %v", err)
+	}
+
+	if err := harness.RunTurn(ctx, sess, "Open the PR.", nopTurnEvents{}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if procSrv.calls != 2 {
+		t.Errorf("sandbox Execute calls = %d, want 2 (dead + replacement)", procSrv.calls)
+	}
+	if openerCalls != 1 {
+		t.Fatalf("opener calls = %d, want 1", openerCalls)
+	}
+	if gotReq.Title != "Fix race" || gotReq.Body != "Details." || gotReq.Repository != repoURL || gotReq.Branch != branch {
+		t.Errorf("opener req = %+v, want Fix race / Details. / %s / %s", gotReq, repoURL, branch)
+	}
+	if !strings.Contains(llmClient.toolResponse, "#42") || !strings.Contains(llmClient.toolResponse, "pull_requests: [42]") {
+		t.Errorf("tool response = %q, want PR #42 and wait suggestion", llmClient.toolResponse)
+	}
+}
+
+func TestRunWorkflow_Working_PublishedPR_SucceedsOnTerminalOutcomes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	deadline := now.Add(15 * time.Minute)
+	const prURL = "https://github.com/gke-labs/test-repo/pull/42"
+
+	cases := []struct {
+		name        string
+		now         time.Time
+		status      herorunv1alpha1.SessionStatus
+		wantSummary string
+	}{
+		{
+			name:        "Finished after opening PR",
+			now:         now,
+			status:      herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseSucceeded, Outcome: herorunv1alpha1.SessionOutcomeFinished, Summary: "PR merged."},
+			wantSummary: "PR merged.",
+		},
+		{
+			name:   "Completed after opening PR",
+			now:    now,
+			status: herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseSucceeded, Outcome: herorunv1alpha1.SessionOutcomeCompleted},
+		},
+		{
+			name:   "MaxTurns after opening PR",
+			now:    now,
+			status: herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseSucceeded, Outcome: herorunv1alpha1.SessionOutcomeMaxTurns},
+		},
+		{
+			name:   "DeadlineExceeded after opening PR",
+			now:    deadline.Add(time.Minute),
+			status: herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseFailed, Outcome: herorunv1alpha1.SessionOutcomeDeadlineExceeded, Error: "session deadline exceeded"},
+		},
+		{
+			name:   "Non-terminal session canceled at deadline after opening PR",
+			now:    deadline.Add(time.Minute),
+			status: herorunv1alpha1.SessionStatus{Phase: herorunv1alpha1.SessionPhaseWaiting},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			runID := "20261201T120000Z-wfprdone"
+			f := newWorkingWorkflowFixture(t, runID, tc.now, &deadline, func(_ *OrchestratorOptions, r *state.Run) {
+				r.PRURL = prURL
+				r.PRTitle = "Optimize router"
+			})
+			sessID := generateSessionID(runID)
+			f.run.SessionID = sessID
+			createTestSession(t, ctx, f.kubeClient, &herorunv1alpha1.Session{
+				ObjectMeta: metav1.ObjectMeta{Name: sessID, Namespace: f.harness.Namespace()},
+				Spec:       herorunv1alpha1.SessionSpec{RunID: runID},
+				Status:     tc.status,
+			})
+
+			if _, err := f.orch.reconcileWorkflow(ctx, newRunWorkflow(f.orch, f.repo, f.run, f.hr)); err != nil {
+				t.Fatalf("reconcileWorkflow: %v", err)
+			}
+			gotRun, err := GetRun(ctx, f.kubeClient, f.harness.Namespace(), runID)
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			if gotRun.Phase != state.PhaseSucceeded || gotRun.PRURL != prURL || gotRun.Summary != tc.wantSummary {
+				t.Errorf("got phase=%s PRURL=%q Summary=%q, want Succeeded/%q/%q", gotRun.Phase, gotRun.PRURL, gotRun.Summary, prURL, tc.wantSummary)
+			}
+			if gotRun.Error != "" || gotRun.ErrorKind != "" {
+				t.Errorf("unexpected error fields: error=%q kind=%q", gotRun.Error, gotRun.ErrorKind)
+			}
+		})
+	}
 }

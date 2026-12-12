@@ -57,6 +57,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
+	"github.com/gke-labs/auto-optimizer/pkg/toolsets/ao"
 )
 
 const (
@@ -1007,28 +1008,66 @@ func (o *Orchestrator) SandboxOwnerForSession(ctx context.Context, obj *herorunv
 	if o == nil || obj == nil || obj.Spec.RunID == "" {
 		return nil, nil
 	}
+	hr, run, repo, err := o.loadSessionRun(ctx, obj)
+	if err != nil {
+		return nil, err
+	}
+	var initialSb *session.Sandbox
+	if o.harness != nil && run.SandboxName != "" {
+		initialSb = o.harness.GetOrAttachSandbox(run.SandboxName)
+	}
+	return o.getOrCreateSandboxOwner(ctx, repo, run, hr, initialSb), nil
+}
+
+// OpenPullRequestForSession executes the harness-enforced verify, export, push,
+// and pull request creation pipeline inline for a HeroRun-owned Session.
+func (o *Orchestrator) OpenPullRequestForSession(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
+	if o == nil || obj == nil || obj.Spec.RunID == "" {
+		return nil, errors.New("session does not belong to a run")
+	}
+	hr, run, repo, err := o.loadSessionRun(ctx, obj)
+	if err != nil {
+		return nil, err
+	}
+	sb := o.sandboxForRun(run)
+	return newRunWorkflow(o, repo, run, hr).openPullRequestInline(ctx, sb, req)
+}
+
+func (o *Orchestrator) loadSessionRun(ctx context.Context, obj *herorunv1alpha1.Session) (*herorunv1alpha1.HeroRun, *state.Run, *state.Repo, error) {
 	ns := cmp.Or(obj.Namespace, o.namespace())
 	hrName := cmp.Or(obj.Spec.HeroRunName, sandboxNameForRun(obj.Spec.RunID))
 	var hr herorunv1alpha1.HeroRun
 	if err := o.kubeClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: hrName}, &hr); err != nil {
-		return nil, fmt.Errorf("getting HeroRun %s: %w", hrName, err)
+		return nil, nil, nil, fmt.Errorf("getting HeroRun %s: %w", hrName, err)
 	}
 	run, err := HeroRunToRun(&hr)
 	if err != nil {
-		return nil, fmt.Errorf("converting HeroRun %s: %w", hrName, err)
+		return nil, nil, nil, fmt.Errorf("converting HeroRun %s: %w", hrName, err)
 	}
 	run.ID = cmp.Or(run.ID, obj.Spec.RunID)
 	run.SandboxName = cmp.Or(run.SandboxName, obj.Spec.SandboxName)
 	run.WorkspaceClaimName = cmp.Or(run.WorkspaceClaimName, obj.Spec.WorkspaceClaimName)
 	repo, err := o.store.GetRepo(ctx, run.Repo)
 	if err != nil {
-		return nil, fmt.Errorf("getting repo %s: %w", run.Repo, err)
+		return nil, nil, nil, fmt.Errorf("getting repo %s: %w", run.Repo, err)
 	}
-	var initialSb *session.Sandbox
+	return &hr, run, repo, nil
+}
+
+func (o *Orchestrator) sandboxForRun(run *state.Run) *session.Sandbox {
+	o.runStatesMu.Lock()
+	var sb *session.Sandbox
+	if rs := o.runStates[run.ID]; rs != nil && rs.sandboxOwner != nil {
+		sb = rs.sandboxOwner.ActiveSandbox()
+	}
+	o.runStatesMu.Unlock()
+	if sb != nil {
+		return sb
+	}
 	if o.harness != nil && run.SandboxName != "" {
-		initialSb = o.harness.GetOrAttachSandbox(run.SandboxName)
+		return o.harness.GetOrAttachSandbox(run.SandboxName)
 	}
-	return o.getOrCreateSandboxOwner(ctx, repo, run, &hr, initialSb), nil
+	return nil
 }
 
 func (o *Orchestrator) getOrCreateSandboxOwner(ctx context.Context, repo *state.Repo, run *state.Run, hr *herorunv1alpha1.HeroRun, initialSb *session.Sandbox) *session.SandboxOwner {

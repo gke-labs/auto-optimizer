@@ -15,6 +15,7 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -40,6 +41,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
+	"github.com/gke-labs/auto-optimizer/pkg/toolsets/ao"
 )
 
 // workflowResult instructs the caller how and when to invoke Run again.
@@ -448,6 +450,9 @@ func (w *runWorkflow) runWorking(ctx context.Context) (workflowResult, error) {
 			if err := w.cancelSession(ctx, &sess, "run deadline exceeded"); err != nil {
 				return workflowResult{}, fmt.Errorf("canceling session %s: %w", sessionID, err)
 			}
+			if w.hasPublishedChanges() {
+				return w.succeedPublished(now, "deadline_exceeded", ""), nil
+			}
 			return w.failDeadlineExceeded(now), nil
 		}
 		if rotateAt, cancelAt, ok := w.rotationTimes(&sess); ok && !now.Before(rotateAt) {
@@ -531,13 +536,25 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 		return workflowResult{}
 	case herorunv1alpha1.SessionOutcomeFinished:
 		w.run.Summary = sess.Status.Summary
+		if w.hasPublishedChanges() {
+			return w.succeedPublished(now, "finished", sess.Status.Summary)
+		}
 		return w.noImprovement(now, "finished", sess.Status.Summary, nil)
 	case herorunv1alpha1.SessionOutcomeCompleted, herorunv1alpha1.SessionOutcomeMaxTurns:
+		if w.hasPublishedChanges() {
+			return w.succeedPublished(now, "succeeded", "")
+		}
 		return w.noImprovement(now, "no_improvement", "session ended without a pull request", nil)
 	case herorunv1alpha1.SessionOutcomeDeadlineExceeded:
+		if w.hasPublishedChanges() {
+			return w.succeedPublished(now, "deadline_exceeded", "")
+		}
 		return w.failDeadlineExceeded(now)
 	case herorunv1alpha1.SessionOutcomeCanceled:
 		if deadline != nil && !now.Before(*deadline) {
+			if w.hasPublishedChanges() {
+				return w.succeedPublished(now, "deadline_exceeded", "")
+			}
 			return w.failDeadlineExceeded(now)
 		}
 		if w.isRotationExpired(now, sess) {
@@ -549,6 +566,9 @@ func (w *runWorkflow) handleSessionOutcome(ctx context.Context, now time.Time, s
 		return w.failRun(now, "session canceled")
 	default:
 		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && deadline != nil && !now.Before(*deadline) {
+			if w.hasPublishedChanges() {
+				return w.succeedPublished(now, "deadline_exceeded", "")
+			}
 			return w.failDeadlineExceeded(now)
 		}
 		if sess.Status.Phase == herorunv1alpha1.SessionPhaseCanceled && w.isRotationExpired(now, sess) {
@@ -658,8 +678,6 @@ func (w *runWorkflow) goalBody(ctx context.Context) string {
 // to the forge, and advances the run to OpeningPR. Sandbox release is deferred to the caller
 // after saving the state transition.
 func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) {
-	log := scoped.Log(ctx)
-
 	if w.run.SandboxName == "" {
 		return w.failRun(w.orch.clock().UTC(), "sandbox name is empty for selecting run"), nil
 	}
@@ -671,22 +689,7 @@ func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) 
 		}
 	}
 
-	destDir, err := os.MkdirTemp("", "ao-export-*")
-	if err != nil {
-		return w.failRun(w.orch.clock().UTC(), fmt.Sprintf("creating temp dir for export: %v", err)), nil
-	}
-	defer func() {
-		if rmErr := os.RemoveAll(destDir); rmErr != nil {
-			log.V(2).Info("failed to remove temp export dir", "dir", destDir, "error", rmErr)
-		}
-	}()
-
-	exportRes, err := sb.ExportCommits(ctx, session.ExportOptions{
-		RepoDir:        "/workspace/repo",
-		Base:           w.run.BaseCommit,
-		DestDir:        destDir,
-		ExpectedAuthor: w.orch.gitAuthor,
-	})
+	exportRes, cleanup, err := w.exportCommits(ctx, sb, state.PhaseSelecting)
 	if err != nil {
 		now := w.orch.clock().UTC()
 		switch {
@@ -700,28 +703,61 @@ func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) 
 			return w.failRun(now, fmt.Sprintf("export commits: %v", err)), nil
 		}
 	}
+	defer cleanup()
 
-	log.V(2).Info("commits exported successfully", "run", w.run.ID, "tip", exportRes.Tip)
-	w.appendEvent(ctx, w.orch.clock().UTC(), state.PhaseSelecting, "commits_exported", fmt.Sprintf("Exported commits with tip %s", exportRes.Tip), map[string]any{"tip": exportRes.Tip})
+	_, pushTime, err := w.pushExportedCommits(ctx, exportRes, state.PhaseSelecting)
+	if err != nil {
+		now := w.orch.clock().UTC()
+		if errors.Is(err, forge.ErrBranchMoved) {
+			return w.failRunWithKind(now, "branch_moved", "remote branch is not at base commit"), nil
+		}
+		return w.failRunWithKind(now, "push_failed", err.Error()), nil
+	}
 
-	var f forge.Forge
-	if w.orch.forgeFor != nil {
-		f, err = w.orch.forgeFor(w.repo.URL)
-		if err != nil {
-			return w.failRunWithKind(w.orch.clock().UTC(), "push_failed", fmt.Sprintf("selecting forge for %s: %v", w.repo.URL, err)), nil
+	w.run.SetPhase(state.PhaseOpeningPR, pushTime)
+	return workflowResult{}, nil
+}
+
+func (w *runWorkflow) exportCommits(ctx context.Context, sb *session.Sandbox, phase state.RunPhase) (*session.ExportResult, func(), error) {
+	destDir, err := os.MkdirTemp("", "ao-export-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating temp dir for export: %w", err)
+	}
+	cleanup := func() {
+		if rmErr := os.RemoveAll(destDir); rmErr != nil {
+			scoped.Log(ctx).V(2).Info("failed to remove temp export dir", "dir", destDir, "error", rmErr)
 		}
 	}
-	if f == nil {
-		return w.failRunWithKind(w.orch.clock().UTC(), "push_failed", fmt.Sprintf("no forge configured for repository %s", w.repo.URL)), nil
+
+	exportRes, err := sb.ExportCommits(ctx, session.ExportOptions{
+		RepoDir:        "/workspace/repo",
+		Base:           w.run.BaseCommit,
+		DestDir:        destDir,
+		ExpectedAuthor: w.orch.gitAuthor,
+	})
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	scoped.Log(ctx).V(2).Info("commits exported successfully", "run", w.run.ID, "tip", exportRes.Tip)
+	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "commits_exported", fmt.Sprintf("Exported commits with tip %s", exportRes.Tip), map[string]any{"tip": exportRes.Tip})
+	return exportRes, cleanup, nil
+}
+
+func (w *runWorkflow) pushExportedCommits(ctx context.Context, exportRes *session.ExportResult, phase state.RunPhase) (forge.Forge, time.Time, error) {
+	f, err := w.selectForge()
+	if err != nil {
+		return nil, time.Time{}, err
 	}
 
 	packFile, err := os.Open(exportRes.PackfilePath)
 	if err != nil {
-		return w.failRunWithKind(w.orch.clock().UTC(), "push_failed", fmt.Sprintf("opening packfile: %v", err)), nil
+		return nil, time.Time{}, fmt.Errorf("opening packfile: %w", err)
 	}
 	defer func() {
 		if closeErr := packFile.Close(); closeErr != nil {
-			log.V(2).Info("failed to close packfile", "error", closeErr)
+			scoped.Log(ctx).V(2).Info("failed to close packfile", "error", closeErr)
 		}
 	}()
 
@@ -731,40 +767,38 @@ func (w *runWorkflow) runSelecting(ctx context.Context) (workflowResult, error) 
 	}
 
 	branchName := w.run.BranchName()
-	if pushErr := forge.PushPackfile(ctx, forge.PushPackfileOptions{
+	if err := forge.PushPackfile(ctx, forge.PushPackfileOptions{
 		RemoteURL:   w.repo.URL,
 		Branch:      branchName,
 		Tip:         plumbing.NewHash(exportRes.Tip),
 		Base:        plumbing.NewHash(w.run.BaseCommit),
 		Packfile:    packFile,
 		Credentials: creds,
-	}); pushErr != nil {
-		now := w.orch.clock().UTC()
-		if errors.Is(pushErr, forge.ErrBranchMoved) {
-			return w.failRunWithKind(now, "branch_moved", "remote branch is not at base commit"), nil
-		}
-		return w.failRunWithKind(now, "push_failed", fmt.Sprintf("push packfile: %v", pushErr)), nil
+	}); err != nil {
+		return nil, time.Time{}, fmt.Errorf("push packfile: %w", err)
 	}
 
 	w.run.Branch = branchName
 	pushTime := w.orch.clock().UTC()
-	w.appendEvent(ctx, pushTime, state.PhaseSelecting, "branch_pushed", fmt.Sprintf("Pushed branch %s with tip %s", branchName, exportRes.Tip), map[string]any{
+	w.appendEvent(ctx, pushTime, phase, "branch_pushed", fmt.Sprintf("Pushed branch %s with tip %s", branchName, exportRes.Tip), map[string]any{
 		"branch": branchName,
 		"tip":    exportRes.Tip,
 	})
-
-	w.run.SetPhase(state.PhaseOpeningPR, pushTime)
-	return workflowResult{}, nil
+	return f, pushTime, nil
 }
 
-func (w *runWorkflow) runVerify(ctx context.Context, sb *session.Sandbox) (workflowResult, bool) {
-	w.appendEvent(ctx, w.orch.clock().UTC(), state.PhaseSelecting, "verify_started", fmt.Sprintf("Running verify command: %s", w.run.Goal.Verify), map[string]any{"command": w.run.Goal.Verify})
+func (w *runWorkflow) execVerify(ctx context.Context, sb *session.Sandbox, phase state.RunPhase) (*session.VerifyResult, bool, error) {
+	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_started", fmt.Sprintf("Running verify command: %s", w.run.Goal.Verify), map[string]any{"command": w.run.Goal.Verify})
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, w.orch.verifyTimeout)
 	res, err := sb.RunVerify(verifyCtx, "/workspace/repo", w.run.Goal.Verify, 50)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded
 	verifyCancel()
+	return res, timedOut, err
+}
 
+func (w *runWorkflow) runVerify(ctx context.Context, sb *session.Sandbox) (workflowResult, bool) {
+	res, timedOut, err := w.execVerify(ctx, sb, state.PhaseSelecting)
 	if ctx.Err() != nil {
 		return workflowResult{}, true
 	}
@@ -846,21 +880,47 @@ func (w *runWorkflow) runOpeningPR(ctx context.Context) (workflowResult, error) 
 		return workflowResult{}, nil
 	}
 
-	var f forge.Forge
-	if w.orch.forgeFor != nil {
-		var err error
-		f, err = w.orch.forgeFor(w.repo.URL)
-		if err != nil {
-			return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", fmt.Sprintf("selecting forge for %s: %v", w.repo.URL, err)), nil
-		}
-	}
-	if f == nil {
-		return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", fmt.Sprintf("no forge configured for repository %s", w.repo.URL)), nil
+	f, err := w.selectForge()
+	if err != nil {
+		return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", err.Error()), nil
 	}
 
+	pr, reused, supported, err := w.openOrReusePR(ctx, f)
+	if err != nil {
+		if ctx.Err() != nil {
+			return workflowResult{}, nil
+		}
+		return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", err.Error()), nil
+	}
+	if !supported {
+		return w.succeedRun(w.orch.clock().UTC(), "pull_request_not_opened", "forge cannot open pull requests", nil), nil
+	}
+
+	w.run.PRURL = pr.URL
+	kind := "pull_request_opened"
+	if reused {
+		kind = "pull_request_reused"
+	}
+	return w.succeedRun(w.orch.clock().UTC(), kind, pr.URL, map[string]any{"url": pr.URL}), nil
+}
+
+func (w *runWorkflow) selectForge() (forge.Forge, error) {
+	if w.orch.forgeFor != nil {
+		f, err := w.orch.forgeFor(w.repo.URL)
+		if err != nil {
+			return nil, fmt.Errorf("selecting forge for %s: %w", w.repo.URL, err)
+		}
+		if f != nil {
+			return f, nil
+		}
+	}
+	return nil, fmt.Errorf("no forge configured for repository %s", w.repo.URL)
+}
+
+func (w *runWorkflow) openOrReusePR(ctx context.Context, f forge.Forge) (*forge.PullRequest, bool, bool, error) {
 	cr, ok := f.(forge.ChangeRequestCreator)
 	if !ok {
-		return w.succeedRun(w.orch.clock().UTC(), "pull_request_not_opened", "forge cannot open pull requests", nil), nil
+		return nil, false, false, nil
 	}
 
 	branch := w.run.BranchName()
@@ -870,39 +930,155 @@ func (w *runWorkflow) runOpeningPR(ctx context.Context) (workflowResult, error) 
 
 	prs, err := cr.ListPullRequests(ctx, w.repo.URL, branch)
 	if err != nil {
-		if ctx.Err() != nil {
-			return workflowResult{}, nil
-		}
-		return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", fmt.Sprintf("listing pull requests: %v", err)), nil
+		return nil, false, true, fmt.Errorf("listing pull requests: %w", err)
 	}
-
-	for _, pr := range prs {
-		if pr.State == "open" && pr.Head == branch {
-			w.run.PRURL = pr.URL
-			return w.succeedRun(w.orch.clock().UTC(), "pull_request_reused", pr.URL, map[string]any{"url": pr.URL}), nil
+	for i := range prs {
+		if prs[i].State == "open" && prs[i].Head == branch {
+			return &prs[i], true, true, nil
 		}
 	}
 
-	base := w.repo.DefaultBranch
-	if base == "" {
-		base = "main"
-	}
-	title := w.run.PRTitle
-	if title == "" {
-		title = fmt.Sprintf("Optimize %s", w.run.GoalName)
-	}
-	body := w.buildPRBody()
-
-	pr, err := cr.OpenPullRequest(ctx, w.repo.URL, branch, base, title, body)
+	base := cmp.Or(w.repo.DefaultBranch, "main")
+	title := cmp.Or(w.run.PRTitle, fmt.Sprintf("Optimize %s", w.run.GoalName))
+	opened, err := cr.OpenPullRequest(ctx, w.repo.URL, branch, base, title, w.buildPRBody())
 	if err != nil {
-		if ctx.Err() != nil {
-			return workflowResult{}, nil
-		}
-		return w.failRunWithKind(w.orch.clock().UTC(), "pull_request_failed", err.Error()), nil
+		return nil, false, true, err
+	}
+	return opened, false, true, nil
+}
+
+const persistPublishedPRTimeout = 10 * time.Second
+
+// openPullRequestInline runs the harness-enforced verify, commit export, branch
+// push, and PR creation pipeline inline during a session tool call and persists
+// the resulting branch and pull request metadata onto HeroRun status.
+func (w *runWorkflow) openPullRequestInline(ctx context.Context, sb *session.Sandbox, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
+	if sb == nil {
+		return nil, errors.New("sandbox is not available for run")
+	}
+	phase := w.run.Phase
+
+	if err := w.verifyInline(ctx, sb, phase); err != nil {
+		return nil, err
 	}
 
-	w.run.PRURL = pr.URL
-	return w.succeedRun(w.orch.clock().UTC(), "pull_request_opened", pr.URL, map[string]any{"url": pr.URL}), nil
+	exportRes, cleanup, err := w.exportCommits(ctx, sb, phase)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	f, _, err := w.pushExportedCommits(ctx, exportRes, phase)
+	if err != nil {
+		return nil, err
+	}
+
+	w.run.PRTitle = req.Title
+	w.run.PRBody = req.Body
+	result := &ao.OpenPullRequestResult{Branch: w.run.Branch}
+	pr, reused, supported, err := w.openOrReusePR(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	if !supported {
+		w.appendEvent(ctx, w.orch.clock().UTC(), phase, "pull_request_not_opened", "forge cannot open pull requests", nil)
+	} else {
+		w.run.PRURL = pr.URL
+		result.Number = pr.Number
+		result.URL = pr.URL
+		result.Reused = reused
+		kind := "pull_request_opened"
+		if reused {
+			kind = "pull_request_reused"
+		}
+		w.appendEvent(ctx, w.orch.clock().UTC(), phase, kind, pr.URL, map[string]any{"url": pr.URL})
+	}
+
+	if err := w.persistPublishedPR(ctx, reused); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (w *runWorkflow) verifyInline(ctx context.Context, sb *session.Sandbox, phase state.RunPhase) error {
+	if w.run.Goal == nil || w.run.Goal.Verify == "" {
+		return nil
+	}
+	res, timedOut, err := w.execVerify(ctx, sb, phase)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		if timedOut {
+			msg := fmt.Sprintf("verify command timed out after %s", w.orch.verifyTimeout)
+			w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, verifyEventData(res, false))
+			return formatVerifyError(msg, res)
+		}
+		return fmt.Errorf("running verify command: %w", err)
+	}
+	if res.ExitCode != 0 {
+		msg := fmt.Sprintf("verify command failed with exit code %d", res.ExitCode)
+		w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, verifyEventData(res, true))
+		return formatVerifyError(msg, res)
+	}
+	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_passed", "Verify command passed", verifyEventData(res, true))
+	return nil
+}
+
+func (w *runWorkflow) persistPublishedPR(ctx context.Context, reused bool) error {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistPublishedPRTimeout)
+	defer cancel()
+
+	hrKey := client.ObjectKeyFromObject(w.hr)
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current herorunv1alpha1.HeroRun
+		if err := w.orch.kubeClient.Get(persistCtx, hrKey, &current); err != nil {
+			return err
+		}
+		current.Status.Branch = w.run.Branch
+		current.Status.PullRequestURL = w.run.PRURL
+		if !reused || current.Status.PRTitle == "" {
+			current.Status.PRTitle = w.run.PRTitle
+			current.Status.PRBody = w.run.PRBody
+		}
+		if err := w.orch.kubeClient.Status().Update(persistCtx, &current); err != nil {
+			return err
+		}
+		updated, convErr := HeroRunToRun(&current)
+		if convErr != nil {
+			scoped.Log(persistCtx).V(2).Info("converting HeroRun for run.json export failed", "run", w.run.ID, "error", convErr)
+		} else if putErr := w.orch.store.PutRun(persistCtx, updated); putErr != nil {
+			scoped.Log(persistCtx).V(2).Info("exporting run.json failed", "run", w.run.ID, "error", putErr)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("persisting pull request on HeroRun %s: %w", w.hr.Name, err)
+	}
+	return nil
+}
+
+func formatVerifyError(msg string, res *session.VerifyResult) error {
+	if res != nil {
+		if tail := strings.TrimSpace(res.Tail); tail != "" {
+			return fmt.Errorf("%s:\n%s", msg, tail)
+		}
+	}
+	return errors.New(msg)
+}
+
+func (w *runWorkflow) hasPublishedChanges() bool {
+	return w.run.PRURL != "" || (w.run.Branch != "" && w.run.PRTitle != "")
+}
+
+func (w *runWorkflow) succeedPublished(now time.Time, kind, msg string) workflowResult {
+	var data map[string]any
+	if w.run.PRURL != "" {
+		data = map[string]any{"url": w.run.PRURL}
+		msg = cmp.Or(msg, w.run.PRURL)
+	} else {
+		msg = cmp.Or(msg, w.run.Branch)
+	}
+	return w.succeedRun(now, kind, msg, data)
 }
 
 func (w *runWorkflow) buildPRBody() string {

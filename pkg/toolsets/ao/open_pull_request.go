@@ -34,10 +34,31 @@ type OpenPullRequestExpectation struct {
 	Branch     string
 }
 
-// OpenPullRequestTool is a run-scoped tool that records the model's request
-// to open a pull request and ends the session so the control plane can take over.
+// OpenPullRequestRequest holds the validated parameters for opening a pull request.
+type OpenPullRequestRequest struct {
+	Repository string
+	Branch     string
+	Title      string
+	Body       string
+}
+
+// OpenPullRequestResult holds the outcome of opening a pull request inline.
+type OpenPullRequestResult struct {
+	Number int
+	URL    string
+	Branch string
+	Reused bool
+}
+
+// OpenPullRequestFunc executes pull request creation inline in the control plane.
+type OpenPullRequestFunc func(ctx context.Context, req OpenPullRequestRequest) (*OpenPullRequestResult, error)
+
+// OpenPullRequestTool is a run-scoped tool that opens a pull request inline when
+// configured with an OpenPullRequestFunc, or records the request and ends the
+// session with session.ErrPullRequestRequested when no callback is set.
 type OpenPullRequestTool struct {
 	expected OpenPullRequestExpectation
+	opener   OpenPullRequestFunc
 
 	Repository string `json:"repository,omitempty"`
 	Branch     string `json:"branch,omitempty"`
@@ -52,17 +73,27 @@ func NewOpenPullRequestTool(expected OpenPullRequestExpectation) *OpenPullReques
 	}
 }
 
+// WithOpener configures an optional control-plane callback that opens the pull
+// request inline and keeps the session running.
+func (t *OpenPullRequestTool) WithOpener(fn OpenPullRequestFunc) *OpenPullRequestTool {
+	t.opener = fn
+	return t
+}
+
 // Schema implements tools.Tool.
 func (t *OpenPullRequestTool) Schema() llm.Tool {
+	desc := "Call this tool to open a pull request. " +
+		"You must commit your changes with git before calling this tool: " +
+		"the control plane pushes the commits that exist on the branch and " +
+		"opens the pull request from them; nothing uncommitted is included."
+	if t.opener == nil {
+		desc += " The session ends after this call."
+	}
 	return llm.Tool{
 		Type: "function",
 		Function: llm.ToolFunction{
-			Name: "open_pull_request",
-			Description: "Call this tool to request opening a pull request. " +
-				"You must commit your changes with git before calling this tool: " +
-				"the control plane pushes the commits that exist on the branch and " +
-				"opens the pull request from them; nothing uncommitted is included. " +
-				"The session ends after this call.",
+			Name:        "open_pull_request",
+			Description: desc,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -91,21 +122,32 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 
 // Run implements tools.Tool. It defaults omitted repository and branch values
 // to the expected values, verifies any provided values match the expected values,
-// rejects an empty title with a tool error, verifies the working tree is clean via
-// git status in the sandbox, and returns session.ErrPullRequestRequested to signal
-// the control plane to take over.
+// rejects an empty title with a tool error, and verifies the working tree is clean
+// via git status in the sandbox. When an OpenPullRequestFunc is configured, it
+// executes the callback inline and keeps the session running; otherwise it returns
+// session.ErrPullRequestRequested to signal the control plane to take over.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
-	if t.Repository == "" {
-		t.Repository = t.expected.Repository
-	} else if !repoMatches(t.Repository, t.expected.Repository) {
-		return llm.Message{}, fmt.Errorf("unexpected repository %q, expected %q", t.Repository, t.expected.Repository)
+	repo, branch, title, body := t.Repository, t.Branch, t.Title, t.Body
+	if t.opener != nil {
+		t.Repository, t.Branch, t.Title, t.Body = "", "", "", ""
 	}
-	if t.Branch == "" {
-		t.Branch = t.expected.Branch
-	} else if t.Branch != t.expected.Branch {
-		return llm.Message{}, fmt.Errorf("unexpected branch %q, expected %q", t.Branch, t.expected.Branch)
+	if repo == "" {
+		repo = t.expected.Repository
+		if t.opener == nil {
+			t.Repository = repo
+		}
+	} else if !repoMatches(repo, t.expected.Repository) {
+		return llm.Message{}, fmt.Errorf("unexpected repository %q, expected %q", repo, t.expected.Repository)
 	}
-	if strings.TrimSpace(t.Title) == "" {
+	if branch == "" {
+		branch = t.expected.Branch
+		if t.opener == nil {
+			t.Branch = branch
+		}
+	} else if branch != t.expected.Branch {
+		return llm.Message{}, fmt.Errorf("unexpected branch %q, expected %q", branch, t.expected.Branch)
+	}
+	if strings.TrimSpace(title) == "" {
 		return llm.Message{}, errors.New("title is required")
 	}
 
@@ -113,11 +155,29 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 		return llm.Message{}, err
 	}
 
-	content := "Pull request recorded. The control plane will review and push your changes."
+	if t.opener == nil {
+		content := "Pull request recorded. The control plane will review and push your changes."
+		return llm.Message{
+			Role:    "tool",
+			Content: &content,
+		}, session.ErrPullRequestRequested
+	}
+
+	res, err := t.opener(ctx, OpenPullRequestRequest{
+		Repository: repo,
+		Branch:     branch,
+		Title:      title,
+		Body:       body,
+	})
+	if err != nil {
+		return llm.Message{}, err
+	}
+
+	content := formatOpenPullRequestResult(res)
 	return llm.Message{
 		Role:    "tool",
 		Content: &content,
-	}, session.ErrPullRequestRequested
+	}, nil
 }
 
 func checkCleanWorkingTree(ctx context.Context, sandbox tools.Sandbox, toolName string) error {
@@ -146,6 +206,29 @@ func checkCleanWorkingTree(ctx context.Context, sandbox tools.Sandbox, toolName 
 		return errors.New(msg)
 	}
 	return nil
+}
+
+func formatOpenPullRequestResult(res *OpenPullRequestResult) string {
+	if res == nil {
+		return "Pull request opened.\n\nCall finish if no further action is needed."
+	}
+	if res.URL != "" {
+		action := "Opened"
+		if res.Reused {
+			action = "Reused existing"
+		}
+		if res.Number > 0 {
+			return fmt.Sprintf(
+				"%s pull request #%d: %s\n\nCall wait with pull_requests: [%d] to monitor for review comments and CI updates, or call finish if no further action is needed.",
+				action, res.Number, res.URL, res.Number,
+			)
+		}
+		return fmt.Sprintf("%s pull request: %s\n\nCall finish if no further action is needed.", action, res.URL)
+	}
+	if res.Branch != "" {
+		return fmt.Sprintf("Pushed branch %s (the configured forge does not support opening pull requests).\n\nCall finish if no further action is needed.", res.Branch)
+	}
+	return "Pull request opened.\n\nCall finish if no further action is needed."
 }
 
 func repoMatches(got, expected string) bool {

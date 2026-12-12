@@ -3833,3 +3833,84 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcile_OpenPullRequestInline(t *testing.T) {
+	const (
+		repoURL = "https://github.com/gke-labs/test-repo"
+		branch  = "auto-optimizer/goal/run-inline"
+	)
+
+	var (
+		calls        []ao.OpenPullRequestRequest
+		firstErrSeen string
+		prResultSeen string
+		attempt      int
+	)
+	sess := pendingSession("inlinepr", herorunv1alpha1.SessionSpec{
+		RunID:            "run-inline",
+		Repository:       repoURL,
+		Branch:           branch,
+		AllowPullRequest: true,
+		InitialPrompt:    "Open a PR and wait or finish.",
+	})
+	env := newTestEnv(t, &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+		toolCallReply("call-pr-1", "open_pull_request", map[string]any{"title": "Fix bug", "body": "Initial attempt."}),
+		func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == "call-pr-1" && m.Content != nil {
+					firstErrSeen = *m.Content
+				}
+			}
+			return toolCallReply("call-pr-2", "open_pull_request", map[string]any{"title": "Fix bug", "body": "Fixed tests."})(ctx, req)
+		},
+		func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == "call-pr-2" && m.Content != nil {
+					prResultSeen = *m.Content
+				}
+			}
+			return toolCallReply("call-fin", "finish", map[string]any{"summary": "Opened PR #42."})(ctx, req)
+		},
+	}}, []client.Object{sess}, func(o *Options) {
+		o.OpenPullRequest = func(_ context.Context, gotSess *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
+			if gotSess.Name != sess.Name {
+				t.Errorf("callback session = %q, want %q", gotSess.Name, sess.Name)
+			}
+			calls = append(calls, req)
+			attempt++
+			if attempt == 1 {
+				return nil, errors.New("verify command failed with exit code 1")
+			}
+			return &ao.OpenPullRequestResult{
+				Number: 42,
+				URL:    "https://github.com/gke-labs/test-repo/pull/42",
+				Branch: req.Branch,
+			}, nil
+		}
+	})
+
+	if _, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sess.Name},
+	}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	got := env.getSession(t, sess.Name)
+	if got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeFinished {
+		t.Fatalf("status = (%q, %q, err=%q), want (Succeeded, Finished)", got.Status.Phase, got.Status.Outcome, got.Status.Error)
+	}
+	if got.Status.Summary != "Opened PR #42." {
+		t.Errorf("summary = %q, want %q", got.Status.Summary, "Opened PR #42.")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("OpenPullRequest calls = %d, want 2", len(calls))
+	}
+	if !strings.Contains(firstErrSeen, "verify command failed") {
+		t.Errorf("first tool result = %q, want verify error", firstErrSeen)
+	}
+	for _, want := range []string{"#42", "https://github.com/gke-labs/test-repo/pull/42", "pull_requests: [42]"} {
+		if !strings.Contains(prResultSeen, want) {
+			t.Errorf("second tool result = %q, want substring %q", prResultSeen, want)
+		}
+	}
+}

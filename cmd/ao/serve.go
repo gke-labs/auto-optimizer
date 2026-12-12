@@ -579,6 +579,7 @@ func setupSessionController(
 		StateStore:      stateStore,
 		HarnessFactory:  harnessFactory,
 		SandboxOwnerFor: orchestrator.SandboxOwnerForSession,
+		OpenPullRequest: orchestrator.OpenPullRequestForSession,
 		ForgeFor:        forgeFor,
 		PRPoller:        prPoller,
 		DefaultToolset:  opts.toolset,

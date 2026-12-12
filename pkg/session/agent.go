@@ -2330,6 +2330,9 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 					sb = active
 				}
 				toolMsg, callErr = h.callWithSandboxRetry(ctx, session, tc.Function.Name, sb, func(s tools.Sandbox) (llm.Message, error) {
+					if err := json.Unmarshal([]byte(args), extraTool); err != nil {
+						return llm.Message{}, fmt.Errorf("failed to parse arguments: %w", err)
+					}
 					return extraTool.Run(ctx, s)
 				})
 			}

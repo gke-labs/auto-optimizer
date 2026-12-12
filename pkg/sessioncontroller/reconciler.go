@@ -78,6 +78,7 @@ type Options struct {
 	StateStore      state.Store
 	HarnessFactory  func(toolset string) (*session.Harness, error)
 	SandboxOwnerFor func(ctx context.Context, obj *herorunv1alpha1.Session) (*session.SandboxOwner, error)
+	OpenPullRequest func(ctx context.Context, obj *herorunv1alpha1.Session, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error)
 	ForgeFor        func(repoURL string) (forge.Forge, error)
 	PRPoller        *forge.PRPoller
 	PRPollInterval  time.Duration
@@ -369,6 +370,11 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	var prTool *ao.OpenPullRequestTool
 	if obj.Spec.AllowPullRequest {
 		prTool = ao.NewOpenPullRequestTool(ao.OpenPullRequestExpectation{Repository: obj.Spec.Repository, Branch: obj.Spec.Branch})
+		if obj.Spec.RunID != "" && r.opts.OpenPullRequest != nil {
+			prTool = prTool.WithOpener(func(toolCtx context.Context, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
+				return r.opts.OpenPullRequest(toolCtx, obj, req)
+			})
+		}
 		extra = append(extra, prTool)
 	}
 	if obj.Spec.RunID != "" {

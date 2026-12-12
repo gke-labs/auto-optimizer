@@ -465,3 +465,69 @@ func TestOpenPullRequestTool_Run_NilSandbox(t *testing.T) {
 		t.Fatal("Run with nil sandbox returned nil error, want error")
 	}
 }
+
+func TestOpenPullRequestTool_InlineOpener(t *testing.T) {
+	ctx := t.Context()
+	expected := OpenPullRequestExpectation{
+		Repository: "https://github.com/example/repo",
+		Branch:     "ao/goal/run-1",
+	}
+
+	var gotReq OpenPullRequestRequest
+	var nextRes *OpenPullRequestResult
+	var nextErr error
+	tool := NewOpenPullRequestTool(expected).WithOpener(func(_ context.Context, req OpenPullRequestRequest) (*OpenPullRequestResult, error) {
+		gotReq = req
+		return nextRes, nextErr
+	})
+
+	if strings.Contains(tool.Schema().Function.Description, "The session ends after this call.") {
+		t.Errorf("inline schema description should not say session ends: %q", tool.Schema().Function.Description)
+	}
+
+	// Opened PR returns number, URL, and wait suggestion with err == nil.
+	nextRes = &OpenPullRequestResult{Number: 42, URL: "https://github.com/example/repo/pull/42", Branch: expected.Branch}
+	tool.Title = "Reduce allocations"
+	tool.Body = "Avoids extra slice copy."
+	sb := &fakeSandbox{}
+	msg, err := tool.Run(ctx, sb)
+	if err != nil {
+		t.Fatalf("Run err = %v, want nil", err)
+	}
+	if len(sb.calls) != 1 {
+		t.Fatalf("sandbox calls = %d, want 1", len(sb.calls))
+	}
+	wantReq := OpenPullRequestRequest{Repository: expected.Repository, Branch: expected.Branch, Title: "Reduce allocations", Body: "Avoids extra slice copy."}
+	if diff := cmp.Diff(wantReq, gotReq); diff != "" {
+		t.Errorf("callback req diff (-want +got):\n%s", diff)
+	}
+	if msg.Role != "tool" || msg.Content == nil {
+		t.Fatalf("unexpected msg: %+v", msg)
+	}
+	for _, want := range []string{"Opened pull request #42", "https://github.com/example/repo/pull/42", "pull_requests: [42]", "wait", "finish"} {
+		if !strings.Contains(*msg.Content, want) {
+			t.Errorf("content = %q, want substring %q", *msg.Content, want)
+		}
+	}
+	if tool.Repository != "" || tool.Branch != "" || tool.Title != "" || tool.Body != "" {
+		t.Errorf("fields not reset between inline calls: %+v", tool)
+	}
+
+	// Reused PR reports reused message and wait suggestion.
+	nextRes = &OpenPullRequestResult{Number: 42, URL: "https://github.com/example/repo/pull/42", Branch: expected.Branch, Reused: true}
+	tool.Title = "Updated title"
+	msg, err = tool.Run(ctx, &fakeSandbox{})
+	if err != nil {
+		t.Fatalf("Run (reused) err = %v, want nil", err)
+	}
+	if msg.Content == nil || !strings.Contains(*msg.Content, "Reused existing pull request #42") {
+		t.Errorf("reused content = %v, want Reused existing pull request #42", msg.Content)
+	}
+
+	// Callback error returns an ordinary error (not ErrPullRequestRequested) so session stays alive.
+	nextRes, nextErr = nil, errors.New("verify command failed")
+	tool.Title = "Broken commit"
+	if _, err := tool.Run(ctx, &fakeSandbox{}); err == nil || errors.Is(err, session.ErrPullRequestRequested) || !strings.Contains(err.Error(), "verify command failed") {
+		t.Errorf("Run (error) err = %v, want ordinary verify error", err)
+	}
+}
