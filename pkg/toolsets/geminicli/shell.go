@@ -25,15 +25,16 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// ShellToolName matches gemini-cli's shell tool name.
+// ShellToolName is the LLM tool name for [RunShellCommandTool]. It matches the
+// shell tool name in gemini-cli.
 const ShellToolName = "run_shell_command"
 
 // maxShellOutputSize limits the maximum size of the output of shell commands.
 const maxShellOutputSize = 8 * (1 << 20) // 8 MB
 
-// RunShellCommandTool executes a bash command inside the sandbox, mirroring
-// gemini-cli's run_shell_command tool. Commands run in the sandbox home
-// directory (the persisted workspace) unless dir_path says otherwise.
+// RunShellCommandTool executes a bash command inside the sandbox and mirrors
+// the gemini-cli run_shell_command tool. Commands run in the sandbox home
+// directory unless DirPath names another directory.
 //
 // TODO: gemini-cli's shell tool also reports "Background PIDs" for any
 // processes left running and the process-group PGID (so the model can
@@ -46,17 +47,19 @@ const maxShellOutputSize = 8 * (1 << 20) // 8 MB
 // `wait_for_previous` parameter (our harness executes tool calls
 // sequentially, so it is not needed yet).
 type RunShellCommandTool struct {
-	// Command is the exact bash command to execute.
+	// Command holds the exact bash command string to execute.
 	Command string `json:"command"`
-	// Description is a brief user-facing description of the command.
+	// Description holds a short user-facing summary of the command.
 	Description string `json:"description,omitempty"`
-	// DirPath is the directory to run the command in, relative to the
-	// workspace root (the sandbox home directory).
+	// DirPath sets the working directory relative to the sandbox home
+	// directory. Leave DirPath empty to run in the workspace root.
 	DirPath string `json:"dir_path,omitempty"`
-	// IsBackground runs the command as a detached background process.
+	// IsBackground starts the command in a detached session with setsid so it
+	// survives after the exec stream closes.
 	IsBackground bool `json:"is_background,omitempty"`
 }
 
+// Schema returns the [llm.Tool] definition for [ShellToolName].
 func (t *RunShellCommandTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -108,6 +111,14 @@ echo "Started background process with PID ${pid}. Output is being logged to ${lo
 echo "--- initial output ---"
 tail -c 2000 -- "$logfile"`
 
+// Run executes Command with bash inside sandbox and returns combined stdout and
+// stderr in an [llm.Message]. It returns an error when Command is empty or
+// sandbox execution fails.
+//
+// Run truncates combined output at 8 MiB and includes the exit code in the
+// message when the command exits non-zero. When IsBackground is true, Run
+// detaches the process with setsid and returns its PID, log path, and initial
+// output.
 func (t *RunShellCommandTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	log := scoped.Log(ctx)
 

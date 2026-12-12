@@ -12,56 +12,58 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package geminicli is a toolset that reproduces the gemini-cli tool surface
-// (https://github.com/google-gemini/gemini-cli, Apache-2.0): the same tool names,
-// schemas, and system prompt, with the tools reimplemented in Go so no Node.js
-// runtime is needed in the sandbox.
-// Forked from kubernetes-sigs/agent-sandbox/examples/sandboxed-tools (commit f83f2d87c1aeeb90407d8cfe9a0c1fad74044304).
+// Package geminicli provides a toolset that reproduces the gemini-cli tool
+// surface in Go. It mirrors the tool names, parameter schemas, and system
+// prompt from https://github.com/google-gemini/gemini-cli under the Apache 2.0
+// license so sandboxes do not require a Node.js runtime.
 //
-// The filesystem tools (list_directory, read_file, write_file, glob,
-// grep_search, replace, read_many_files) are implemented by the
-// geminicli-toolbox binary running inside the sandbox (see the toolbox
-// subpackage and cmd/geminicli-toolbox);
-// run_shell_command executes bash directly. The sandbox image must therefore
-// provide bash and the geminicli-toolbox binary — see
-// images/geminicli-toolbox.
+// This package originates from
+// kubernetes-sigs/agent-sandbox/examples/sandboxed-tools at commit
+// f83f2d87c1aeeb90407d8cfe9a0c1fad74044304.
+//
+// The [ToolboxBinary] helper runs inside the sandbox and implements the
+// filesystem tools list_directory, read_file, write_file, glob, grep_search,
+// replace, and read_many_files. [RunShellCommandTool] executes bash directly
+// inside the sandbox. Sandbox images for this toolset must include both bash
+// and the [ToolboxBinary] executable built from cmd/geminicli-toolbox and
+// packaged in images/geminicli-toolbox.
 package geminicli
 
 import (
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
-// DefaultImage is the sandbox image expected by this toolset. It is not
-// published to a registry: build it from the repo root and load it into your
-// cluster (see examples/sandboxed-tools/images/geminicli-toolbox/Dockerfile).
+// DefaultImage names the default sandbox container image for this toolset.
+// No public registry hosts this image. Operators build it from the repository
+// root with images/geminicli-toolbox/Dockerfile and load it into the cluster.
 const DefaultImage = "geminicli-toolbox:latest"
 
-// Toolset exposes the gemini-cli tools and prompts.
+// Toolset implements toolsets.Toolset for the gemini-cli tool surface.
 type Toolset struct{}
 
-// New returns the geminicli toolset.
+// New returns a [Toolset] configured with the gemini-cli tools and system
+// prompt.
 func New() *Toolset {
 	return &Toolset{}
 }
 
-// Name implements toolsets.Toolset.
+// Name returns "geminicli", the identifier that selects this toolset.
 func (t *Toolset) Name() string {
 	return "geminicli"
 }
 
-// SystemPrompt implements toolsets.Toolset.
+// SystemPrompt returns the autonomous gemini-cli system prompt that seeds new
+// sessions.
 func (t *Toolset) SystemPrompt() string {
 	return systemPrompt
 }
 
-// RegisterTools implements toolsets.Toolset.
+// RegisterTools adds the implemented gemini-cli tools to registry. It registers
+// [ListDirectoryTool], [ReadFileTool], [WriteFileTool], [GlobTool], [GrepTool],
+// [ReplaceTool], [ReadManyFilesTool], and [RunShellCommandTool].
 //
-// This registers the subset of gemini-cli's tools that make sense in a
-// headless sandbox and that we have implemented so far. The remaining gaps,
-// from gemini-cli's full tool manifest
-// (packages/core/src/tools/definitions/base-declarations.ts), are listed
-// below; we may never implement some of them, but the list is the inventory
-// of what is missing:
+// The TODO notes below list the remaining tools from the gemini-cli manifest
+// at packages/core/src/tools/definitions/base-declarations.ts.
 //
 // TODO: web_fetch - fetch URL(s) and process their content with a prompt.
 // Needs outbound network access from the sandbox (or host-side fetching) and
@@ -114,7 +116,7 @@ func (t *Toolset) RegisterTools(registry *tools.Registry) {
 	registry.Add(&RunShellCommandTool{})
 }
 
-// DefaultImage implements toolsets.Toolset.
+// DefaultImage returns the [DefaultImage] constant for this toolset.
 func (t *Toolset) DefaultImage() string {
 	return DefaultImage
 }
