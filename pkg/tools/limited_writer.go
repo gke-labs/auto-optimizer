@@ -19,8 +19,9 @@ import (
 	"sync"
 )
 
-// LimitedWriter is a Writer that limits the amount of data that can be written to it.
-// It is also safe for concurrent use by multiple goroutines (e.g. multiple writers).
+// LimitedWriter is an io.Writer that limits the cumulative volume of bytes stored in its buffer.
+// It prevents excessive memory usage or overly large outputs when capturing command executions.
+// It is safe for concurrent use by multiple goroutines.
 type LimitedWriter struct {
 	mutex     sync.Mutex
 	buffer    bytes.Buffer
@@ -28,6 +29,9 @@ type LimitedWriter struct {
 	truncated bool
 }
 
+// Write appends the provided byte slice to the internal buffer up to the configured limit.
+// If the data exceeds the limit, Write discards the overflowing bytes and marks the writer as truncated.
+// It always returns the full length of the input slice and a nil error to satisfy the io.Writer interface.
 func (w *LimitedWriter) Write(p []byte) (int, error) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
@@ -50,25 +54,32 @@ func (w *LimitedWriter) Write(p []byte) (int, error) {
 	return w.buffer.Write(p)
 }
 
+// String returns a string representation of the captured buffer contents.
+// Callers use this method to inspect the accumulated output of a command execution.
 func (w *LimitedWriter) String() string {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.buffer.String()
 }
 
+// Truncated reports whether any incoming data was discarded because of the buffer limit.
+// Callers check this flag to determine if the output was cut off.
 func (w *LimitedWriter) Truncated() bool {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.truncated
 }
 
+// Len returns the current number of bytes stored in the buffer.
+// This length never exceeds the configured limit.
 func (w *LimitedWriter) Len() int {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	return w.buffer.Len()
 }
 
-// NewLimitedWriter creates a new LimitedWriter with the given limit.
+// NewLimitedWriter creates and initializes a LimitedWriter with the specified capacity limit.
+// A limit of zero disables truncation and allows the buffer to grow without boundaries.
 func NewLimitedWriter(limit int) *LimitedWriter {
 	return &LimitedWriter{limit: limit}
 }
