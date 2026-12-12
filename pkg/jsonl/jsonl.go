@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package jsonl provides helpers for reading JSON Lines files where records
-// are separated by newlines, blank lines are allowed, and fragments from
-// interrupted writes are skipped.
+// Package jsonl reads records from JSON Lines (JSONL) files.
+// The package handles newline-separated records.
+// The reader permits empty lines and ignores them.
+// The reader also detects partial writes, such as line fragments from interrupted writes.
+// The reader logs and skips these invalid fragments so that subsequent complete records can still be read.
 package jsonl
 
 import (
@@ -31,10 +33,11 @@ import (
 )
 
 // Read reads all records of type T from a JSONL file in order.
-// Records are separated by newlines, and blank lines are ignored.
-// Any line that does not parse as a record or has no trailing newline is
-// treated as a fragment from an interrupted write, logged with the file path
-// and byte offset, and skipped.
+// The function expects each record to end with a newline.
+// The function skips any empty line.
+// The function detects line fragments that do not parse as valid JSON or lack a trailing newline.
+// When the function encounters such a fragment, it assumes an interrupted write produced the fragment.
+// The function then logs the path and byte offset of the fragment and continues reading the rest of the file.
 func Read[T any](ctx context.Context, path string) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
