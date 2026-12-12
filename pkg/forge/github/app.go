@@ -57,12 +57,17 @@ type appAuth struct {
 	tokens        map[int64]installationToken
 }
 
-// WithClock overrides the clock used for JWT signing and token expiry checks.
+// WithClock overrides the clock that [Forge] uses when signing GitHub App JWTs
+// and checking installation token expiry. By default, [Forge] uses [time.Now].
 func WithClock(now func() time.Time) Option {
 	return func(f *Forge) { f.now = now }
 }
 
-// NewApp creates a GitHub Forge authenticated as a GitHub App using a PKCS#1 or PKCS#8 RSA PEM key.
+// NewApp returns a [Forge] that authenticates as a GitHub App. It requires a
+// non-empty appID and a PKCS#1 or PKCS#8 RSA private key in privateKeyPEM. The
+// returned [Forge] signs RS256 JWTs on demand to request installation access
+// tokens. It caches installation IDs and tokens and refreshes each token before
+// it expires.
 func NewApp(appID string, privateKeyPEM []byte, opts ...Option) (*Forge, error) {
 	appID = strings.TrimSpace(appID)
 	if appID == "" {
