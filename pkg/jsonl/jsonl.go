@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package jsonl provides helpers for reading JSON Lines files where records
-// are separated by newlines, blank lines are allowed, and fragments from
-// interrupted writes are skipped.
+// The jsonl package reads and parses files formatted as JSON Lines (JSONL).
+// It handles files where each line represents a single JSON record.
+// The package skips empty lines and partial records from interrupted writes so that it can recover from sudden process terminations.
 package jsonl
 
 import (
@@ -30,11 +30,10 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
-// Read reads all records of type T from a JSONL file in order.
-// Records are separated by newlines, and blank lines are ignored.
-// Any line that does not parse as a record or has no trailing newline is
-// treated as a fragment from an interrupted write, logged with the file path
-// and byte offset, and skipped.
+// Read parses a JSON Lines file and returns its records in their original order.
+// The function skips blank lines and unreadable entries.
+// It logs any line that lacks a trailing newline or fails to parse as valid JSON.
+// The function treats such lines as partial records from interrupted writes to prevent corrupted data from stopping the reader.
 func Read[T any](ctx context.Context, path string) ([]T, error) {
 	f, err := os.Open(path)
 	if err != nil {
