@@ -96,10 +96,10 @@ func (f *FakeForge) ListRefs(ctx context.Context, repoURL string) (map[string]st
 	return cpy, nil
 }
 
-// FetchTree returns an fs.FS containing the files configured for the commit.
-// If prefix is non-empty, only files under that path prefix are read;
-// blobs outside the prefix are skipped without reading their contents.
-// If prefix is empty, all files in the tree are fetched.
+// FetchTree returns an [fs.FS] containing the files configured for commit.
+// When prefix is non-empty, FetchTree reads only files under prefix and skips
+// blobs outside that path. When prefix is empty, FetchTree fetches every file
+// in the tree.
 func (f *FakeForge) FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

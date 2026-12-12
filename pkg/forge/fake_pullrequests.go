@@ -22,9 +22,9 @@ import (
 
 var _ ChangeRequestCreator = (*FakeForge)(nil)
 
-// OpenPullRequest opens a pull request on the fake forge repository.
-// If an error was set via SetOpenPullRequestError, that error is returned once.
-// If an open pull request already exists with the same head and base, PullRequestExistsError is returned.
+// OpenPullRequest creates an in-memory pull request for repoURL.
+// It consumes and returns any one-shot error from [FakeForge.SetOpenPullRequestError].
+// When an open pull request already exists for head and base, it returns [PullRequestExistsError].
 func (f *FakeForge) OpenPullRequest(ctx context.Context, repoURL, head, base, title, body string) (*PullRequest, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -112,14 +112,14 @@ func (f *FakeForge) SetPullRequests(repoURL string, prs []PullRequest) {
 	f.pullRequests[repoURL] = cpy
 }
 
-// SetOpenPullRequestError sets an error to be returned once by the next OpenPullRequest call.
+// SetOpenPullRequestError configures a one-shot error that the next OpenPullRequest call returns.
 func (f *FakeForge) SetOpenPullRequestError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.openPullRequestError = err
 }
 
-// SetListPullRequestsError sets an error to be returned once by the next ListPullRequests call.
+// SetListPullRequestsError configures a one-shot error that the next ListPullRequests call returns.
 func (f *FakeForge) SetListPullRequestsError(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

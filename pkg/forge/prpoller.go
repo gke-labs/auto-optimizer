@@ -35,9 +35,12 @@ const DefaultPRPollInterval = 2 * time.Minute
 
 // PRSnapshot holds a cached pull request and its deterministic version token.
 type PRSnapshot struct {
+	// PullRequest holds the pull request metadata from the forge.
 	PullRequest PullRequest
-	Version     string
-	ObservedAt  time.Time
+	// Version is the deterministic hash that [PullRequestVersion] computes.
+	Version string
+	// ObservedAt is the UTC timestamp when the poller fetched this snapshot.
+	ObservedAt time.Time
 }
 
 // PullRequestVersion computes a deterministic version token for pr from its
@@ -60,11 +63,14 @@ func PullRequestVersion(pr PullRequest) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// PRPollerOptions configures a PRPoller.
+// PRPollerOptions configures a [PRPoller].
 type PRPollerOptions struct {
-	ForgeFor     func(repoURL string) (Forge, error)
+	// ForgeFor resolves the [Forge] to query for a repository URL.
+	ForgeFor func(repoURL string) (Forge, error)
+	// PollInterval sets the duration between polling sweeps. Non-positive values default to [DefaultPRPollInterval].
 	PollInterval time.Duration
-	Clock        func() time.Time
+	// Clock returns the current time for snapshot timestamps. A nil clock defaults to [time.Now].
+	Clock func() time.Time
 }
 
 // PRPoller periodically polls watched repositories and caches pull request snapshots
@@ -106,7 +112,7 @@ func (p *PRPoller) PollInterval() time.Duration {
 	return p.pollInterval
 }
 
-// Watch registers interest in a pull request so its repository is polled.
+// Watch registers interest in a pull request so [PRPoller] polls its repository.
 func (p *PRPoller) Watch(repoURL string, number int) {
 	if repoURL == "" || number <= 0 {
 		return
@@ -129,8 +135,8 @@ func (p *PRPoller) Watch(repoURL string, number int) {
 	}
 }
 
-// Subscribe registers a listener that runs whenever a pull request is newly
-// cached or its Version changes. Listeners run outside the poller lock.
+// Subscribe registers fn to run whenever [PRPoller] caches a pull request for
+// the first time or observes a new Version. Listeners run outside the poller lock.
 func (p *PRPoller) Subscribe(fn func(repoURL string, number int, snap PRSnapshot)) {
 	if fn == nil {
 		return
@@ -235,7 +241,7 @@ func (p *PRPoller) pollRepos(ctx context.Context, repos []string) error {
 	return errors.Join(errs...)
 }
 
-// Run polls watched repositories periodically until ctx is canceled.
+// Run polls watched repositories periodically until the caller cancels ctx.
 func (p *PRPoller) Run(ctx context.Context) error {
 	log := scoped.Log(ctx)
 	log.Info("starting PR poller loop", "interval", p.pollInterval)
