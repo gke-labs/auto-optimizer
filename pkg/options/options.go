@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package options delegates standard option struct binding and resolution to
-// github.com/gke-labs/gke-labs-infra/options with auto-optimizer's default
-// AO_ environment variable prefix. It treats empty environment variables as
-// unset so empty ConfigMap entries loaded via envFrom preserve defaults.
+// Package options binds Go option structs to CLI flags, environment variables,
+// key-value maps, and programmatic defaults. It delegates option binding and
+// resolution to github.com/gke-labs/gke-labs-infra/options with
+// auto-optimizer's [DefaultEnvPrefix] prefix.
 //
-// Precedence when using Resolve or Parse is:
+// This package treats empty environment variables as unset by default. That
+// prevents empty Kubernetes ConfigMap entries loaded through envFrom from
+// erasing defaults.
 //
-//	explicit CLI flags > environment variables > map/ConfigMap > InitDefaults()
+// From highest to lowest precedence, [Resolve] and [Parse] apply explicit CLI
+// flags, environment variables, map entries, and defaults from [InitDefaults].
 package options
 
 import (
@@ -29,7 +32,8 @@ import (
 	infraoptions "github.com/gke-labs/gke-labs-infra/options"
 )
 
-// DefaultEnvPrefix is the default prefix prepended to derived environment variable names.
+// DefaultEnvPrefix is the prefix that [Resolve] and [Parse] prepend to derived
+// environment variable names by default.
 const DefaultEnvPrefix = "AO_"
 
 func lookupNonEmptyEnv(key string) (string, bool) {
@@ -39,70 +43,89 @@ func lookupNonEmptyEnv(key string) (string, bool) {
 	return "", false
 }
 
-// Defaulter is implemented by option structs that populate their own default values.
+// Defaulter marks an option struct that populates its own default values
+// through an InitDefaults method. [InitDefaults] discovers and invokes this
+// interface across nested structs.
 type Defaulter = infraoptions.Defaulter
 
-// ResolveOption configures Resolve and Parse.
+// ResolveOption configures how [Resolve] and [Parse] load configuration
+// sources.
 type ResolveOption = infraoptions.ResolveOption
 
-// InitDefaults recursively walks struct fields on target and invokes InitDefaults()
-// on every struct implementing Defaulter.
+// InitDefaults walks struct fields on target recursively and calls InitDefaults
+// on every struct that implements [Defaulter]. It initializes nested structs
+// before their parent so a parent struct can override child defaults.
 func InitDefaults(target any) error {
 	return infraoptions.InitDefaults(target)
 }
 
-// BindFlags registers CLI flags on flagSet bound to the exported option fields of target.
+// BindFlags registers CLI flags on flagSet for the exported option fields of
+// target.
 func BindFlags(flagSet *flag.FlagSet, target any) error {
 	return infraoptions.BindFlags(flagSet, target)
 }
 
-// LoadEnv applies non-empty environment variables with the given prefix (e.g. DefaultEnvPrefix)
-// from the current process environment to target.
+// LoadEnv applies non-empty environment variables with the given prefix from
+// the process environment to target. It treats empty values as unset so empty
+// ConfigMap entries preserve defaults. Pass an empty prefix to read unprefixed
+// environment variables.
 func LoadEnv(target any, prefix string) error {
 	return infraoptions.LoadEnvFrom(target, prefix, lookupNonEmptyEnv)
 }
 
-// LoadEnvFrom applies environment variables with the given prefix using lookupEnv to target.
+// LoadEnvFrom applies environment variables with the given prefix to target
+// using lookupEnv. Unlike [LoadEnv], it forwards values from lookupEnv without
+// filtering empty strings. When lookupEnv is nil, it uses [os.LookupEnv].
 func LoadEnvFrom(target any, prefix string, lookupEnv func(string) (string, bool)) error {
 	return infraoptions.LoadEnvFrom(target, prefix, lookupEnv)
 }
 
-// LoadMap applies lowerCamelCase key-value entries (such as Kubernetes ConfigMap.Data)
-// to target.
+// LoadMap applies lowerCamelCase key-value entries from data to target, such as
+// Kubernetes ConfigMap data. It skips empty and whitespace-only values to
+// preserve existing defaults. For string slice fields, the case-insensitive
+// value "none" clears the slice to nil.
 func LoadMap(target any, data map[string]string) error {
 	return infraoptions.LoadMap(target, data)
 }
 
-// UnknownMapKeys returns a sorted slice of keys present in data that do not match
-// any option field on target.
+// UnknownMapKeys returns a sorted slice of keys in data that do not match any
+// option field on target. It returns nil when data is empty or every key
+// matches.
 func UnknownMapKeys(target any, data map[string]string) ([]string, error) {
 	return infraoptions.UnknownMapKeys(target, data)
 }
 
-// WithFlagSet provides the parsed FlagSet whose explicitly-set flags override
-// environment variables, map values, and defaults.
+// WithFlagSet supplies a parsed [flag.FlagSet] to [Resolve]. [Resolve] inspects
+// flagSet with [flag.FlagSet.Visit] so only explicitly set flags override
+// environment variables, map entries, and defaults.
 func WithFlagSet(flagSet *flag.FlagSet) ResolveOption {
 	return infraoptions.WithFlagSet(flagSet)
 }
 
-// WithEnvPrefix overrides the environment variable prefix used by Resolve and Parse.
-// If not provided, DefaultEnvPrefix is used.
+// WithEnvPrefix overrides the environment variable prefix that [Resolve] and
+// [Parse] use instead of [DefaultEnvPrefix]. Pass an empty string to read
+// unprefixed environment variables.
 func WithEnvPrefix(prefix string) ResolveOption {
 	return infraoptions.WithEnvPrefix(prefix)
 }
 
-// WithLookupEnv overrides the environment variable lookup function used by Resolve and Parse.
+// WithLookupEnv replaces the environment variable lookup function that
+// [Resolve] and [Parse] use. By default, they read the process environment and
+// treat empty values as unset. Passing nil falls back to [os.LookupEnv].
 func WithLookupEnv(lookupEnv func(string) (string, bool)) ResolveOption {
 	return infraoptions.WithLookupEnv(lookupEnv)
 }
 
-// WithoutEnv disables environment variable loading during Resolve and Parse.
+// WithoutEnv disables environment variable loading during [Resolve] and
+// [Parse].
 func WithoutEnv() ResolveOption {
 	return infraoptions.WithoutEnv()
 }
 
-// WithMap provides a lowerCamelCase key-value map (such as ConfigMap.Data) to apply
-// above defaults and below environment variables and explicit CLI flags.
+// WithMap supplies a lowerCamelCase key-value map to [Resolve] and [Parse],
+// such as Kubernetes ConfigMap data. Map entries override defaults from
+// [InitDefaults] while yielding to environment variables and explicit CLI
+// flags.
 func WithMap(data map[string]string) ResolveOption {
 	return infraoptions.WithMap(data)
 }
@@ -117,19 +140,19 @@ func withDefaultEnv(resolveOptions []ResolveOption) []ResolveOption {
 	return combined
 }
 
-// Resolve populates target using the full precedence chain:
-//
-//	explicit CLI flags > environment variables > map/ConfigMap > InitDefaults()
-//
-// Resolve loads non-empty environment variables with DefaultEnvPrefix unless
-// overridden by WithEnvPrefix, WithLookupEnv, or WithoutEnv.
+// Resolve populates target from highest to lowest precedence using explicit CLI
+// flags, environment variables, map entries, and defaults from [InitDefaults].
+// It resolves into a fresh struct instance so removed map keys revert to
+// defaults and errors leave target unchanged. By default, Resolve reads
+// non-empty environment variables with [DefaultEnvPrefix] unless callers pass
+// [WithEnvPrefix], [WithLookupEnv], or [WithoutEnv].
 func Resolve(target any, resolveOptions ...ResolveOption) error {
 	return infraoptions.Resolve(target, withDefaultEnv(resolveOptions)...)
 }
 
-// Parse initializes defaults on target, registers flags on flagSet, parses arguments,
-// and resolves target with full precedence (explicit CLI flags > environment variables
-// > map/ConfigMap > InitDefaults()).
+// Parse initializes defaults on target, registers flags on flagSet, parses
+// arguments, and calls [Resolve] with flagSet and resolveOptions. It applies
+// the same precedence and default environment behavior as [Resolve].
 func Parse(flagSet *flag.FlagSet, arguments []string, target any, resolveOptions ...ResolveOption) error {
 	return infraoptions.Parse(flagSet, arguments, target, withDefaultEnv(resolveOptions)...)
 }
