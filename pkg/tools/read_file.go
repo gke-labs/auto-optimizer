@@ -24,13 +24,16 @@ import (
 )
 
 // ReadFileTool reads the contents of a specified file from the sandbox.
-// This tool implements the [Tool] interface. It wraps the standard 'cat' command.
+// This tool implements the Tool interface by wrapping the standard 'cat' command.
+// It allows the LLM to inspect the content of source files and other files in the workspace.
 type ReadFileTool struct {
 	// Path specifies the location of the file to read.
+	// It can be an absolute path or a relative path from the current working directory.
 	Path string `json:"path"`
 }
 
-// Schema returns the JSON schema that describes the file reading tool to the LLM.
+// Schema returns the tool metadata and parameter definitions for reading files.
+// The LLM uses this schema to understand how to formulate file read requests.
 func (t *ReadFileTool) Schema() llm.Tool {
 	// Area of future investigation: do the models favor certain names (e.g. antigravity uses view_file)
 	return llm.Tool{
@@ -52,7 +55,9 @@ func (t *ReadFileTool) Schema() llm.Tool {
 	}
 }
 
-// Run reads the file in the sandbox and returns its contents.
+// Run reads the file inside the provided sandbox and returns its contents.
+// It executes the standard 'cat' utility to retrieve the file data.
+// It returns an error if the path is empty or if the sandbox command execution fails entirely.
 func (t *ReadFileTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, error) {
 	log := scoped.Log(ctx)
 

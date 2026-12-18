@@ -25,16 +25,18 @@ import (
 )
 
 // WriteFileTool writes content to a file inside the sandbox.
-// This tool implements the [Tool] interface. It automatically creates any missing parent directories.
+// This tool implements the Tool interface by creating or overwriting files in the workspace.
+// It automatically creates any missing parent directories to simplify file creation for the LLM.
 type WriteFileTool struct {
-	// Path specifies the path of the file to write.
+	// Path specifies the target file path inside the sandbox.
 	Path string `json:"path"`
 
-	// Content contains the data to write to the file.
+	// Content contains the raw data to write into the file.
 	Content string `json:"content"`
 }
 
-// Schema returns the JSON schema that describes the file writing tool to the LLM.
+// Schema returns the tool metadata and parameter definitions for writing files.
+// The LLM uses this schema to construct file-write commands.
 func (t *WriteFileTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -59,7 +61,9 @@ func (t *WriteFileTool) Schema() llm.Tool {
 	}
 }
 
-// Run writes the specified content to the file in the sandbox and returns a success message.
+// Run executes the file writing action inside the provided sandbox.
+// It first ensures that the target directory exists and then writes the payload using standard input redirection.
+// It returns a success message or an error if the path is empty or sandbox commands fail.
 func (t *WriteFileTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, error) {
 	log := scoped.Log(ctx)
 

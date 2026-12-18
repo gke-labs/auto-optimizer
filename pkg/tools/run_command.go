@@ -23,13 +23,16 @@ import (
 )
 
 // RunCommand executes shell commands inside the sandbox.
-// This tool implements the [Tool] interface. It runs commands inside a 'sh' shell.
+// This tool implements the Tool interface by running commands inside a 'sh' shell.
+// It allows the LLM to run arbitrary tests, build commands, and script execution inside the workspace.
 type RunCommand struct {
 	// Command contains the shell command string to run.
+	// This command executes under the default system shell 'sh'.
 	Command string `json:"command"`
 }
 
-// Schema returns the JSON schema that describes the command execution tool to the LLM.
+// Schema returns the tool metadata and parameter definitions for command execution.
+// The LLM uses this schema to construct command invocations.
 func (t *RunCommand) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -50,7 +53,9 @@ func (t *RunCommand) Schema() llm.Tool {
 	}
 }
 
-// Run executes the command in the sandbox and returns its standard output, standard error, and exit code.
+// Run executes the shell command inside the provided sandbox.
+// It wraps the command inside a 'sh -c' execution block.
+// It returns a formatted message containing the captured stdout, stderr, and exit code.
 func (t *RunCommand) Run(ctx context.Context, sandbox Sandbox) (llm.Message, error) {
 	log := scoped.Log(ctx)
 

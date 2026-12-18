@@ -23,14 +23,16 @@ import (
 )
 
 // ListFilesTool lists files and directories inside the sandbox.
-// This tool implements the [Tool] interface. It wraps the standard 'ls' command.
+// This tool implements the Tool interface by wrapping the standard 'ls' command.
+// It allows the LLM to inspect the workspace filesystem hierarchy.
 type ListFilesTool struct {
-	// Path specifies the directory to list.
-	// If empty, the tool lists the current directory.
+	// Path specifies the target directory to list.
+	// When this value is empty, the tool lists the contents of the current directory.
 	Path string `json:"path"`
 }
 
-// Schema returns the JSON schema that describes the file listing tool to the LLM.
+// Schema returns the tool metadata and parameter definitions for listing files.
+// The LLM uses this schema to understand how to formulate listing requests.
 func (t *ListFilesTool) Schema() llm.Tool {
 	return llm.Tool{
 		Type: "function",
@@ -50,7 +52,9 @@ func (t *ListFilesTool) Schema() llm.Tool {
 	}
 }
 
-// Run executes the file listing command in the sandbox and returns the list of files.
+// Run executes the file listing command inside the provided sandbox.
+// It runs the standard 'ls' utility and converts the outputs into an LLM message.
+// It returns an error if the sandbox command execution fails entirely.
 func (t *ListFilesTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, error) {
 	log := scoped.Log(ctx)
 
