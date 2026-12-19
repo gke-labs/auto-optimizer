@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -569,5 +570,139 @@ func TestResponseBodyLimit(t *testing.T) {
 				t.Errorf("%s error = %v; want %v", tc.name, err, errResponseTooLarge)
 			}
 		})
+	}
+}
+
+func TestParseRepo_ValidAndRejectedInputs(t *testing.T) {
+	validCases := []struct {
+		repoURL   string
+		wantOwner string
+		wantName  string
+	}{
+		{"https://github.com/gke-labs/auto-optimizer", "gke-labs", "auto-optimizer"},
+		{"https://github.com/gke-labs/auto-optimizer.git", "gke-labs", "auto-optimizer"},
+		{"https://github.com/gke-labs/auto-optimizer/", "gke-labs", "auto-optimizer"},
+		{"https://github.com/gke-labs/.github", "gke-labs", ".github"},
+		{"https://ghe.example.com/gke-labs/auto-optimizer", "gke-labs", "auto-optimizer"},
+		{"http://127.0.0.1:8080/acme/widgets", "acme", "widgets"},
+		{"git://github.com/gke-labs/auto-optimizer.git", "gke-labs", "auto-optimizer"},
+		{"git@github.com:gke-labs/auto-optimizer.git", "gke-labs", "auto-optimizer"},
+		{"git@ghe.example.com:gke-labs/auto-optimizer.git", "gke-labs", "auto-optimizer"},
+		{"ssh://git@github.com/gke-labs/auto-optimizer.git", "gke-labs", "auto-optimizer"},
+		{"github.com/gke-labs/auto-optimizer/", "gke-labs", "auto-optimizer"},
+		{"ghe.example.com/gke-labs/auto-optimizer", "gke-labs", "auto-optimizer"},
+		{"gke-labs/auto-optimizer/", "gke-labs", "auto-optimizer"},
+	}
+	for _, tc := range validCases {
+		owner, name, err := parseRepo(tc.repoURL)
+		if err != nil {
+			t.Errorf("parseRepo(%q) failed: %v", tc.repoURL, err)
+			continue
+		}
+		if owner != tc.wantOwner || name != tc.wantName {
+			t.Errorf("parseRepo(%q) = (%q, %q); want (%q, %q)", tc.repoURL, owner, name, tc.wantOwner, tc.wantName)
+		}
+	}
+
+	const secret = "ghp_super_secret_token"
+	rejectedCases := []struct {
+		name    string
+		repoURL string
+	}{
+		{"empty", ""},
+		{"relative parent traversal", "../admin"},
+		{"scp parent traversal", "git@github.com:../admin"},
+		{"https multi-segment traversal", "https://github.com/org/repo/../../admin/other"},
+		{"scp multi-segment traversal", "git@github.com:org/repo/../../admin/other"},
+		{"https query injection", "https://github.com/org/repo?state=open"},
+		{"https trailing query", "https://github.com/org/repo?"},
+		{"https fragment injection", "https://github.com/org/repo#frag"},
+		{"shorthand query injection", "org/repo?state=open"},
+		{"shorthand fragment injection", "org/repo#frag"},
+		{"host shorthand query injection", "github.com/org/repo?state=open"},
+		{"scp query injection", "git@github.com:org/repo?state=open"},
+		{"encoded slash between segments", "https://github.com/org%2frepo"},
+		{"encoded leading slash", "https://github.com/%2forg/repo"},
+		{"encoded trailing slash", "https://github.com/org/repo%2f"},
+		{"encoded query in owner", "https://github.com/org%3f/repo"},
+		{"encoded fragment in owner", "https://github.com/org%23/repo"},
+		{"double-encoded slash", "https://github.com/org%252f/repo"},
+		{"multiple leading and trailing slashes", "https://github.com///owner/repo///"},
+		{"scp multiple leading and trailing slashes", "git@github.com:///owner/repo///"},
+		{"shorthand double trailing slash", "github.com/owner/repo//"},
+		{"https embedded credentials", "https://user:" + secret + "@github.com/org/repo"},
+		{"https embedded credentials short host", "https://user:" + secret + "@evil/repo"},
+		{"git scheme userinfo", "git://" + secret + "@github.com/org/repo"},
+		{"scp embedded password", "git:" + secret + "@github.com:org/repo"},
+		{"ssh embedded password", "ssh://user:" + secret + "@github.com/org/repo"},
+		{"opaque scheme credentials", "https:user:" + secret + "@github.com/org/repo"},
+		{"shorthand secret with dot-dot", secret + "..@evil/repo"},
+		{"file scheme", "file:///tmp/owner/repo"},
+		{"absolute local path", "/tmp/owner/repo"},
+		{"dot relative path", "./owner/repo"},
+		{"three-segment relative path", "a/b/c"},
+		{"missing owner on remote", "https://evil.example/onlyrepo"},
+		{"double slash path", "https://github.com/owner//repo"},
+	}
+	for _, tc := range rejectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, name, err := parseRepo(tc.repoURL)
+			if err == nil {
+				t.Fatalf("parseRepo(%q) = (%q, %q), want error", tc.repoURL, owner, name)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("parseRepo error leaked embedded secret: %v", err)
+			}
+		})
+	}
+}
+
+func TestForgeAPI_RejectsMaliciousRepoURLBeforeHTTP(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := New("token", WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	_, pkcs1PEM, _ := generateTestRSAKey(t)
+	appClient, err := NewApp("12345", pkcs1PEM, WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+
+	const secret = "ghp_api_secret_token"
+	badURLs := []string{
+		"../admin",
+		"https://github.com/org%2frepo",
+		"https://user:" + secret + "@github.com/org/repo",
+	}
+
+	ctx := t.Context()
+	title := "Updated title"
+	for _, repoURL := range badURLs {
+		for _, call := range []struct {
+			name string
+			fn   func() error
+		}{
+			{"ListPullRequests", func() error { _, err := client.ListPullRequests(ctx, repoURL, ""); return err }},
+			{"OpenPullRequest", func() error { _, err := client.OpenPullRequest(ctx, repoURL, "head", "main", "t", "b"); return err }},
+			{"GetPullRequest", func() error { _, err := client.GetPullRequest(ctx, repoURL, 1); return err }},
+			{"CreatePullRequestComment", func() error { _, err := client.CreatePullRequestComment(ctx, repoURL, 1, "hi", 0); return err }},
+			{"UpdatePullRequest", func() error { _, err := client.UpdatePullRequest(ctx, repoURL, 1, &title, nil); return err }},
+			{"AppListPullRequests", func() error { _, err := appClient.ListPullRequests(ctx, repoURL, ""); return err }},
+		} {
+			err := call.fn()
+			if err == nil {
+				t.Errorf("%s(%q) succeeded, want error", call.name, repoURL)
+			} else if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s leaked embedded secret in error: %v", call.name, err)
+			}
+		}
+	}
+
+	if got := requests.Load(); got != 0 {
+		t.Errorf("server received %d HTTP requests for invalid repository URLs, want 0", got)
 	}
 }
