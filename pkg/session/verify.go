@@ -19,15 +19,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 
+	"github.com/go-logr/logr"
+
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/tools"
 )
 
 const (
-	defaultTailLines = 50
-	maxTailBytes     = 64 << 10 // 64 KiB cap on combined verify output tail
+	defaultTailLines         = 50
+	maxTailBytes             = 64 << 10 // 64 KiB cap on combined verify output tail
+	maxVerifyLogBytes        = 10 << 20 // 10 MiB cap on streamed verify output log
+	verifyLogTruncatedNotice = "\n[output truncated at 10 MiB]\n"
 )
 
 // VerifyResult contains the exit code and the output tail of a verify command.
@@ -42,15 +48,30 @@ type VerifyResult struct {
 // If the command fails to complete after producing output, RunVerify returns a
 // partial VerifyResult with the captured tail alongside the error.
 func (s *Sandbox) RunVerify(ctx context.Context, repoDir, command string, tailLines int) (*VerifyResult, error) {
+	return s.RunVerifyTo(ctx, repoDir, command, tailLines, nil)
+}
+
+// RunVerifyTo runs a goal's verify command in the sandbox at repoDir, keeps
+// the bounded output tail in [VerifyResult], and tees combined stdout and
+// stderr to logOut when non-nil up to a 10 MiB cap.
+func (s *Sandbox) RunVerifyTo(ctx context.Context, repoDir, command string, tailLines int, logOut io.Writer) (*VerifyResult, error) {
 	if s == nil {
 		return nil, errors.New("sandbox is nil")
 	}
-	return RunVerify(ctx, s, repoDir, command, tailLines)
+	return RunVerifyTo(ctx, s, repoDir, command, tailLines, logOut)
 }
 
 // RunVerify runs a goal's verify command in sb at repoDir and keeps the last
 // tailLines lines of combined stdout and stderr, capped at 64 KiB.
 func RunVerify(ctx context.Context, sb tools.Sandbox, repoDir, command string, tailLines int) (*VerifyResult, error) {
+	return RunVerifyTo(ctx, sb, repoDir, command, tailLines, nil)
+}
+
+// RunVerifyTo runs a goal's verify command in sb at repoDir, keeps the bounded
+// output tail in [VerifyResult], and tees combined stdout and stderr to logOut
+// when non-nil up to a 10 MiB cap.
+// Write errors on logOut are logged and do not abort the verify command.
+func RunVerifyTo(ctx context.Context, sb tools.Sandbox, repoDir, command string, tailLines int, logOut io.Writer) (*VerifyResult, error) {
 	if sb == nil {
 		return nil, errors.New("sandbox is nil")
 	}
@@ -61,10 +82,14 @@ func RunVerify(ctx context.Context, sb tools.Sandbox, repoDir, command string, t
 	}
 
 	tw := newTailWriter(tailLines)
+	var out io.Writer = tw
+	if logOut != nil {
+		out = io.MultiWriter(tw, newCappedLogWriter(scoped.Log(ctx), logOut, maxVerifyLogBytes))
+	}
 	opts := tools.ExecCommandOptions{
 		Command: []string{"sh", "-c", fullCmd},
-		Stdout:  tw,
-		Stderr:  tw,
+		Stdout:  out,
+		Stderr:  out,
 	}
 
 	res, err := sb.ExecCommand(ctx, opts)
@@ -79,6 +104,73 @@ func RunVerify(ctx context.Context, sb tools.Sandbox, repoDir, command string, t
 		ExitCode: res.ExitCode,
 		Tail:     tw.String(),
 	}, nil
+}
+
+// VerifyEventData builds the event data payload for verify_passed and verify_failed events.
+func VerifyEventData(res *VerifyResult, includeExitCode bool, logName string) map[string]any {
+	data := make(map[string]any, 3)
+	if res != nil {
+		if includeExitCode {
+			data["exitCode"] = res.ExitCode
+		}
+		if res.Tail != "" {
+			data["tail"] = res.Tail
+		}
+	}
+	if logName != "" {
+		data["logFile"] = logName
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return data
+}
+
+type cappedLogWriter struct {
+	mu        sync.Mutex
+	out       io.Writer
+	log       logr.Logger
+	limit     int64
+	written   int64
+	truncated bool
+	failed    bool
+}
+
+func newCappedLogWriter(log logr.Logger, out io.Writer, limit int64) *cappedLogWriter {
+	return &cappedLogWriter{out: out, log: log, limit: limit}
+}
+
+func (w *cappedLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	n := len(p)
+	if n == 0 || w.truncated || w.failed {
+		return n, nil
+	}
+
+	remaining := w.limit - w.written
+	chunk := p
+	overflow := int64(n) > remaining
+	if overflow {
+		chunk = p[:remaining]
+	}
+	if len(chunk) > 0 {
+		if _, err := w.out.Write(chunk); err != nil {
+			w.log.Error(err, "failed to write verify output log")
+			w.failed = true
+			return n, nil
+		}
+		w.written += int64(len(chunk))
+	}
+	if overflow {
+		w.truncated = true
+		if _, err := io.WriteString(w.out, verifyLogTruncatedNotice); err != nil {
+			w.log.Error(err, "failed to write verify log truncation notice")
+			w.failed = true
+		}
+	}
+	return n, nil
 }
 
 // shellQuote wraps s in single quotes and escapes any embedded single quotes.

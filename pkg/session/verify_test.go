@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +354,49 @@ func TestRunVerify_CapsOversizedOutput(t *testing.T) {
 	}
 	if !strings.HasSuffix(res.Tail, "\nFAIL: verify\n") {
 		t.Errorf("Tail suffix = %q, want %q", res.Tail[len(res.Tail)-20:], "\nFAIL: verify\n")
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunVerifyTo(t *testing.T) {
+	run := func(srv *fakeProcessServer, tailLines int, out io.Writer) *VerifyResult {
+		t.Helper()
+		sb, cleanup := setupTestProcessClient(t, srv, nil, "")
+		defer cleanup()
+		res, err := sb.RunVerifyTo(t.Context(), "/workspace/repo", "test.sh", tailLines, out)
+		if err != nil {
+			t.Fatalf("RunVerifyTo() error = %v", err)
+		}
+		return res
+	}
+
+	var logBuf bytes.Buffer
+	res := run(&fakeProcessServer{startStdout: [][]byte{[]byte("l1\nl2\nl3\nl4\n")}}, 2, &logBuf)
+	if res.Tail != "l3\nl4\n" || logBuf.String() != "l1\nl2\nl3\nl4\n" {
+		t.Errorf("Tail=%q log=%q, want last 2 lines and full log", res.Tail, logBuf.String())
+	}
+
+	logBuf.Reset()
+	chunk := bytes.Repeat([]byte("a"), 1<<20)
+	chunks := make([][]byte, 11)
+	for i := range chunks {
+		chunks[i] = chunk
+	}
+	res = run(&fakeProcessServer{startStdout: chunks, startStderr: [][]byte{[]byte("\nFINAL FAIL\n")}, startExit: 1}, 5, &logBuf)
+	got := logBuf.Bytes()
+	if res.ExitCode != 1 || !strings.HasSuffix(res.Tail, "\nFINAL FAIL\n") {
+		t.Errorf("ExitCode=%d Tail=%q", res.ExitCode, res.Tail[max(0, len(res.Tail)-32):])
+	}
+	wantLen := maxVerifyLogBytes + len(verifyLogTruncatedNotice)
+	if len(got) != wantLen || !bytes.HasSuffix(got, []byte(verifyLogTruncatedNotice)) || bytes.Count(got, []byte(verifyLogTruncatedNotice)) != 1 {
+		t.Errorf("capped log len=%d count=%d, want %d with single notice", len(got), bytes.Count(got, []byte(verifyLogTruncatedNotice)), wantLen)
+	}
+
+	res = run(&fakeProcessServer{startStdout: [][]byte{[]byte("ok\n")}}, 50, errWriter{err: errors.New("disk full")})
+	if res.ExitCode != 0 || res.Tail != "ok\n" {
+		t.Errorf("write error affected verify: %+v", res)
 	}
 }

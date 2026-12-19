@@ -25,6 +25,7 @@ import (
 
 var (
 	validGoalNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+	validLogNamePattern  = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$`)
 )
 
 // ValidateRepoKey checks that all components of key are non-empty and free of
@@ -88,6 +89,21 @@ func ValidateGoalName(name string) error {
 	}
 	if name == "." || name == ".." || strings.Contains(name, "..") {
 		return fmt.Errorf("goal name %q contains illegal relative path component", name)
+	}
+	return nil
+}
+
+// ValidateLogName checks that name is a clean single-segment filename safe for
+// storage under a run's logs directory.
+func ValidateLogName(name string) error {
+	if name == "" {
+		return errors.New("log name cannot be empty")
+	}
+	if !validLogNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid log name %q: must start with a letter, digit, '_', or '-' and contain only letters, digits, '.', '_', or '-'", name)
+	}
+	if strings.Contains(name, "..") {
+		return fmt.Errorf("log name %q contains illegal relative path component", name)
 	}
 	return nil
 }

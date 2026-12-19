@@ -85,3 +85,16 @@ func TestParseRepoKey_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLogName(t *testing.T) {
+	for _, name := range []string{"verify-20261124T121000.000000000Z.log", "verify-1.log", "_run_01.txt", "-output.log"} {
+		if err := ValidateLogName(name); err != nil {
+			t.Errorf("ValidateLogName(%q) = %v, want nil", name, err)
+		}
+	}
+	for _, name := range []string{"", ".", "..", ".hidden", "../events.jsonl", "sub/file.log", `sub\file.log`, "a..b.log", "has space.log", "has\ttab.log", "has\nnewline.log", "null\x00byte.log"} {
+		if err := ValidateLogName(name); err == nil {
+			t.Errorf("ValidateLogName(%q) = nil, want error", name)
+		}
+	}
+}

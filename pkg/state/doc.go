@@ -23,6 +23,7 @@
 //	repos/<host>/<owner>/<name>/goals/<goal>/goal.json
 //	repos/<host>/<owner>/<name>/runs/<run-id>/run.json
 //	repos/<host>/<owner>/<name>/runs/<run-id>/events.jsonl
+//	repos/<host>/<owner>/<name>/runs/<run-id>/logs/<log-name>
 //	repos/<host>/<owner>/<name>/runs/<run-id>/pending_messages/<session-id>.jsonl
 //
 // # Single-writer model

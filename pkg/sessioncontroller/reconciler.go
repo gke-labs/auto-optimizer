@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -790,7 +791,7 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 		return nil, err
 	}
 	if hr.Spec.GoalDefinition != nil && hr.Spec.GoalDefinition.Verify != "" {
-		if err := r.runGoalVerify(ctx, sb, hr.Spec.GoalDefinition.Verify); err != nil {
+		if err := r.runGoalVerify(ctx, obj, sb, hr.Spec.GoalDefinition.Verify); err != nil {
 			return nil, err
 		}
 	}
@@ -824,29 +825,55 @@ func (r *Reconciler) updatePullRequest(ctx context.Context, obj *herorunv1alpha1
 	return &ao.UpdatePullRequestResult{Number: req.Number, URL: prURL, Branch: details.Head, HeadSHA: tip}, nil
 }
 
-func (r *Reconciler) runGoalVerify(ctx context.Context, sb tools.Sandbox, verifyCmd string) error {
+func (r *Reconciler) runGoalVerify(ctx context.Context, obj *herorunv1alpha1.Session, sb tools.Sandbox, verifyCmd string) error {
+	var (
+		logName string
+		logFile io.WriteCloser
+		logOut  io.Writer
+	)
+	if r.opts.StateStore != nil && obj.Spec.RunID != "" && obj.Spec.Repository != "" {
+		if repoKey, err := state.ParseRepoURL(obj.Spec.Repository); err != nil {
+			scoped.Log(ctx).Error(err, "failed to parse repository for verify log", "run", obj.Spec.RunID)
+		} else if name, f, err := state.CreateUniqueRunLog(ctx, r.opts.StateStore, repoKey, obj.Spec.RunID, "verify", r.opts.Clock().UTC()); err != nil {
+			scoped.Log(ctx).Error(err, "failed to create verify output log", "run", obj.Spec.RunID)
+		} else {
+			logName, logFile, logOut = name, f, f
+		}
+	}
+
 	verifyCtx, cancel := context.WithTimeout(ctx, r.opts.VerifyTimeout)
-	res, err := session.RunVerify(verifyCtx, sb, "/workspace/repo", verifyCmd, 50)
+	res, err := session.RunVerifyTo(verifyCtx, sb, "/workspace/repo", verifyCmd, 50, logOut)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded
 	cancel()
+
+	if closeErr := state.CloseRunLog(logFile); closeErr != nil {
+		scoped.Log(ctx).Error(closeErr, "failed to close verify output log", "run", obj.Spec.RunID, "logFile", logName)
+		logName = ""
+	}
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if timedOut {
+			msg := fmt.Sprintf("verify command timed out after %s", r.opts.VerifyTimeout)
+			r.appendRunEvent(ctx, obj, "verify_failed", msg, session.VerifyEventData(res, false, logName))
 			if res != nil && res.Tail != "" {
-				return fmt.Errorf("verify command timed out after %s:\n%s", r.opts.VerifyTimeout, res.Tail)
+				return fmt.Errorf("%s:\n%s", msg, res.Tail)
 			}
-			return fmt.Errorf("verify command timed out after %s", r.opts.VerifyTimeout)
+			return errors.New(msg)
 		}
 		return fmt.Errorf("running verify command: %w", err)
 	}
 	if res.ExitCode != 0 {
+		msg := fmt.Sprintf("verify command failed with exit code %d", res.ExitCode)
+		r.appendRunEvent(ctx, obj, "verify_failed", msg, session.VerifyEventData(res, true, logName))
 		if res.Tail != "" {
-			return fmt.Errorf("verify command failed with exit code %d:\n%s", res.ExitCode, res.Tail)
+			return fmt.Errorf("%s:\n%s", msg, res.Tail)
 		}
-		return fmt.Errorf("verify command failed with exit code %d", res.ExitCode)
+		return errors.New(msg)
 	}
+	r.appendRunEvent(ctx, obj, "verify_passed", "Verify command passed", session.VerifyEventData(res, true, logName))
 	return nil
 }
 
@@ -936,7 +963,7 @@ func resolveUpdateBaseCommit(ctx context.Context, sb tools.Sandbox, f forge.Forg
 }
 
 func (r *Reconciler) appendRunEvent(ctx context.Context, obj *herorunv1alpha1.Session, kind, message string, data any) {
-	if r.opts.StateStore == nil || obj.Spec.Repository == "" {
+	if r.opts.StateStore == nil || obj.Spec.RunID == "" || obj.Spec.Repository == "" {
 		return
 	}
 	repoKey, err := state.ParseRepoURL(obj.Spec.Repository)
