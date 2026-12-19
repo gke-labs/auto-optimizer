@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -218,6 +219,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) == 2 && parts[0] != "" && parts[1] == "rerun" && r.Method == http.MethodPost {
 			s.handlePostRun(w, r, parts[0])
+			return
+		}
+		if len(parts) == 3 && parts[0] != "" && parts[1] == "logs" && parts[2] != "" && r.Method == http.MethodGet {
+			s.handleGetRunLog(w, r, parts[0], parts[2])
 			return
 		}
 		s.render404(w, r, "Run not found")
@@ -552,6 +557,53 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request, runID stri
 		Sessions: sessions,
 	}); err != nil {
 		scoped.Log(r.Context()).Error(err, "rendering run page", "run", runID)
+	}
+}
+
+func (s *Server) handleGetRunLog(w http.ResponseWriter, r *http.Request, runID, name string) {
+	if err := state.ValidateRunID(runID); err != nil {
+		s.render404(w, r, fmt.Sprintf("Invalid run ID %q: %v", runID, err))
+		return
+	}
+	if err := state.ValidateLogName(name); err != nil {
+		s.render404(w, r, fmt.Sprintf("Invalid log name %q: %v", name, err))
+		return
+	}
+	if s.stateStore == nil {
+		s.render404(w, r, fmt.Sprintf("Log %q not found", name))
+		return
+	}
+
+	runRec, err := run.GetRun(r.Context(), s.kubeClient, s.namespace, runID)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			s.render404(w, r, fmt.Sprintf("Run %q not found", runID))
+			return
+		}
+		s.writeInternalError(r.Context(), w, err, "finding run", "run", runID)
+		return
+	}
+
+	f, err := s.stateStore.OpenRunLog(r.Context(), runRec.Repo, runRec.ID, name)
+	if err != nil {
+		if errors.Is(err, state.ErrNotFound) {
+			s.render404(w, r, fmt.Sprintf("Log %q not found", name))
+			return
+		}
+		s.writeInternalError(r.Context(), w, err, "opening run log", "run", runID, "log", name)
+		return
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			scoped.Log(r.Context()).V(4).Info("closing run log", "run", runID, "log", name, "error", err)
+		}
+	}()
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, f); err != nil {
+		scoped.Log(r.Context()).V(4).Info("streaming run log", "run", runID, "log", name, "error", err)
 	}
 }
 

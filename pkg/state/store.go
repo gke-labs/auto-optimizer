@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,6 +102,12 @@ type Store interface {
 
 	// ClearPendingMessages deletes the pending_messages file for a session in a run.
 	ClearPendingMessages(ctx context.Context, key RepoKey, runID string, sessionID string) error
+
+	// CreateRunLog creates a new log file under a run's logs directory.
+	CreateRunLog(ctx context.Context, key RepoKey, runID, name string) (io.WriteCloser, error)
+
+	// OpenRunLog opens an existing log file under a run's logs directory for reading.
+	OpenRunLog(ctx context.Context, key RepoKey, runID, name string) (io.ReadCloser, error)
 }
 
 // FileStore implements [Store] using files under a root state directory.
@@ -137,6 +144,19 @@ func (s *FileStore) runPath(key RepoKey, runID string) string {
 
 func (s *FileStore) eventsPath(key RepoKey, runID string) string {
 	return filepath.Join(s.repoDir(key), "runs", runID, "events.jsonl")
+}
+
+func (s *FileStore) validatedRunLogPath(key RepoKey, runID, name string) (string, error) {
+	if err := ValidateRepoKey(key); err != nil {
+		return "", err
+	}
+	if err := validatePathSegment("run id", runID); err != nil {
+		return "", err
+	}
+	if err := ValidateLogName(name); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.repoDir(key), "runs", runID, "logs", name), nil
 }
 
 func (s *FileStore) pendingMessagesPath(key RepoKey, runID string, sessionID string) string {
@@ -631,4 +651,71 @@ func (s *FileStore) ClearPendingMessages(ctx context.Context, key RepoKey, runID
 		return fmt.Errorf("clearing pending messages file %s: %w", p, err)
 	}
 	return nil
+}
+
+// CreateRunLog creates a new log file under repos/<host>/<owner>/<name>/runs/<runID>/logs/<name>.
+// It fails with an error wrapping [os.ErrExist] if the file already exists.
+func (s *FileStore) CreateRunLog(ctx context.Context, key RepoKey, runID, name string) (io.WriteCloser, error) {
+	p, err := s.validatedRunLogPath(key, runID, name)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("creating directory %s: %w", dir, err)
+	}
+	scoped.Log(ctx).V(2).Info("creating run log", "repo", key.String(), "run", runID, "log", name)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("creating run log %s: %w", p, err)
+	}
+	return f, nil
+}
+
+// OpenRunLog opens an existing log file under a run's logs directory for reading.
+// It returns an error wrapping [ErrNotFound] when the log file does not exist.
+func (s *FileStore) OpenRunLog(ctx context.Context, key RepoKey, runID, name string) (io.ReadCloser, error) {
+	p, err := s.validatedRunLogPath(key, runID, name)
+	if err != nil {
+		return nil, err
+	}
+	scoped.Log(ctx).V(2).Info("opening run log", "repo", key.String(), "run", runID, "log", name)
+	f, err := os.Open(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("run log %q for run %s: %w", name, runID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("opening run log %s: %w", p, err)
+	}
+	return f, nil
+}
+
+const runLogTimeFormat = "20060102T150405.000000000Z"
+
+// CreateUniqueRunLog allocates a unique timestamped log file named
+// "<prefix>-<YYYYMMDDTHHMMSS.nnnnnnnnnZ>[-N].log" using store.CreateRunLog.
+func CreateUniqueRunLog(ctx context.Context, store Store, key RepoKey, runID, prefix string, at time.Time) (string, io.WriteCloser, error) {
+	ts := at.UTC().Format(runLogTimeFormat)
+	for i := range 100 {
+		name := fmt.Sprintf("%s-%s.log", prefix, ts)
+		if i > 0 {
+			name = fmt.Sprintf("%s-%s-%d.log", prefix, ts, i)
+		}
+		f, err := store.CreateRunLog(ctx, key, runID, name)
+		if err == nil {
+			return name, f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, fmt.Errorf("allocating unique %s log name for %s: too many collisions", prefix, ts)
+}
+
+// CloseRunLog closes w if non-nil and returns any flush or close error.
+func CloseRunLog(w io.WriteCloser) error {
+	if w == nil {
+		return nil
+	}
+	return w.Close()
 }

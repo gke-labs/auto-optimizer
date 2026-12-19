@@ -107,6 +107,19 @@ func (RunPageData) EventTail(e state.Event) string {
 	return tail
 }
 
+// EventLogFile returns the validated log file name stored in e.Data, if present.
+func (RunPageData) EventLogFile(e state.Event) string {
+	m, ok := e.Data.(map[string]any)
+	if !ok {
+		return ""
+	}
+	name, _ := m["logFile"].(string)
+	if err := state.ValidateLogName(name); err != nil {
+		return ""
+	}
+	return name
+}
+
 //go:embed run_page.html
 var runPageHTML string
 

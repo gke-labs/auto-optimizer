@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -795,52 +796,49 @@ func (w *runWorkflow) pushExportedCommits(ctx context.Context, exportRes *sessio
 	return f, pushTime, nil
 }
 
-func (w *runWorkflow) execVerify(ctx context.Context, sb *session.Sandbox, phase state.RunPhase) (*session.VerifyResult, bool, error) {
-	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_started", fmt.Sprintf("Running verify command: %s", w.run.Goal.Verify), map[string]any{"command": w.run.Goal.Verify})
+func (w *runWorkflow) execVerify(ctx context.Context, sb *session.Sandbox, phase state.RunPhase) (*session.VerifyResult, string, bool, error) {
+	now := w.orch.clock().UTC()
+	w.appendEvent(ctx, now, phase, "verify_started", fmt.Sprintf("Running verify command: %s", w.run.Goal.Verify), map[string]any{"command": w.run.Goal.Verify})
+
+	logName, logFile, err := state.CreateUniqueRunLog(ctx, w.orch.store, w.repo.Key(), w.run.ID, "verify", now)
+	var logOut io.Writer
+	if err != nil {
+		scoped.Log(ctx).Error(err, "failed to create verify output log", "run", w.run.ID)
+	} else {
+		logOut = logFile
+	}
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, w.orch.verifyTimeout)
-	res, err := sb.RunVerify(verifyCtx, "/workspace/repo", w.run.Goal.Verify, 50)
+	res, err := sb.RunVerifyTo(verifyCtx, "/workspace/repo", w.run.Goal.Verify, 50, logOut)
 	timedOut := errors.Is(err, context.DeadlineExceeded) || verifyCtx.Err() == context.DeadlineExceeded || status.Code(err) == codes.DeadlineExceeded
 	verifyCancel()
-	return res, timedOut, err
+
+	if closeErr := state.CloseRunLog(logFile); closeErr != nil {
+		scoped.Log(ctx).Error(closeErr, "failed to close verify output log", "run", w.run.ID, "logFile", logName)
+		logName = ""
+	}
+	return res, logName, timedOut, err
 }
 
 func (w *runWorkflow) runVerify(ctx context.Context, sb *session.Sandbox) (workflowResult, bool) {
-	res, timedOut, err := w.execVerify(ctx, sb, state.PhaseSelecting)
+	res, logName, timedOut, err := w.execVerify(ctx, sb, state.PhaseSelecting)
 	if ctx.Err() != nil {
 		return workflowResult{}, true
 	}
 	if err != nil {
 		now := w.orch.clock().UTC()
 		if timedOut {
-			return w.verifyFailed(now, fmt.Sprintf("verify command timed out after %s", w.orch.verifyTimeout), verifyEventData(res, false)), true
+			return w.verifyFailed(now, fmt.Sprintf("verify command timed out after %s", w.orch.verifyTimeout), session.VerifyEventData(res, false, logName)), true
 		}
 		return w.failRunWithKind(now, "verify_error", fmt.Sprintf("running verify command: %v", err)), true
 	}
 	if res.ExitCode != 0 {
 		msg := fmt.Sprintf("verify command failed with exit code %d", res.ExitCode)
-		return w.verifyFailed(w.orch.clock().UTC(), msg, verifyEventData(res, true)), true
+		return w.verifyFailed(w.orch.clock().UTC(), msg, session.VerifyEventData(res, true, logName)), true
 	}
 
-	w.appendEvent(ctx, w.orch.clock().UTC(), state.PhaseSelecting, "verify_passed", "Verify command passed", verifyEventData(res, true))
+	w.appendEvent(ctx, w.orch.clock().UTC(), state.PhaseSelecting, "verify_passed", "Verify command passed", session.VerifyEventData(res, true, logName))
 	return workflowResult{}, false
-}
-
-func verifyEventData(res *session.VerifyResult, includeExitCode bool) map[string]any {
-	if res == nil {
-		return nil
-	}
-	data := make(map[string]any, 2)
-	if includeExitCode {
-		data["exitCode"] = res.ExitCode
-	}
-	if res.Tail != "" {
-		data["tail"] = res.Tail
-	}
-	if len(data) == 0 {
-		return nil
-	}
-	return data
 }
 
 func (w *runWorkflow) appendEvent(ctx context.Context, at time.Time, phase state.RunPhase, kind, msg string, data any) {
@@ -1012,24 +1010,24 @@ func (w *runWorkflow) verifyInline(ctx context.Context, sb *session.Sandbox, pha
 	if w.run.Goal == nil || w.run.Goal.Verify == "" {
 		return nil
 	}
-	res, timedOut, err := w.execVerify(ctx, sb, phase)
+	res, logName, timedOut, err := w.execVerify(ctx, sb, phase)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		if timedOut {
 			msg := fmt.Sprintf("verify command timed out after %s", w.orch.verifyTimeout)
-			w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, verifyEventData(res, false))
+			w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, session.VerifyEventData(res, false, logName))
 			return formatVerifyError(msg, res)
 		}
 		return fmt.Errorf("running verify command: %w", err)
 	}
 	if res.ExitCode != 0 {
 		msg := fmt.Sprintf("verify command failed with exit code %d", res.ExitCode)
-		w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, verifyEventData(res, true))
+		w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_failed", msg, session.VerifyEventData(res, true, logName))
 		return formatVerifyError(msg, res)
 	}
-	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_passed", "Verify command passed", verifyEventData(res, true))
+	w.appendEvent(ctx, w.orch.clock().UTC(), phase, "verify_passed", "Verify command passed", session.VerifyEventData(res, true, logName))
 	return nil
 }
 

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -3536,6 +3537,19 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 			return textReply("Done.")(ctx, req)
 		}
 	}
+	readLog := func(t *testing.T, store state.Store, key state.RepoKey, runID, name string) string {
+		t.Helper()
+		rc, err := store.OpenRunLog(t.Context(), key, runID, name)
+		if err != nil {
+			t.Fatalf("OpenRunLog(%q): %v", name, err)
+		}
+		body, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("ReadAll(%q): %v", name, err)
+		}
+		return string(body)
+	}
 
 	t.Run("fast-forward update pushes commits, updates PR metadata, and records events", func(t *testing.T) {
 		repoURL, bareDir, workDir, baseSHA := initTestPRRepo(t, branch)
@@ -3589,17 +3603,22 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadEvents: %v", err)
 		}
-		var sawPushed, sawUpdated bool
+		var sawVerifyPassed, sawPushed, sawUpdated bool
 		for _, ev := range events {
-			if ev.Kind == "branch_pushed" {
+			switch ev.Kind {
+			case "verify_passed":
+				sawVerifyPassed = true
+				m, _ := ev.Data.(map[string]any)
+				logName, _ := m["logFile"].(string)
+				_ = readLog(t, stateStore, repoKey, "run-ff", logName)
+			case "branch_pushed":
 				sawPushed = true
-			}
-			if ev.Kind == "pull_request_updated" {
+			case "pull_request_updated":
 				sawUpdated = true
 			}
 		}
-		if !sawPushed || !sawUpdated {
-			t.Errorf("events = %+v, want branch_pushed and pull_request_updated", events)
+		if !sawVerifyPassed || !sawPushed || !sawUpdated {
+			t.Errorf("events = %+v, want verify_passed, branch_pushed, and pull_request_updated", events)
 		}
 	})
 
@@ -3724,11 +3743,19 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{
 			Number: 42, Head: branch, Base: "main", State: "open",
 		}})
+		stateStore := state.NewFileStore(t.TempDir())
+		repoKey, err := state.ParseRepoURL(repoURL)
+		if err != nil {
+			t.Fatalf("ParseRepoURL: %v", err)
+		}
+		if err := stateStore.PutRepo(t.Context(), &state.Repo{URL: repoURL, Host: repoKey.Host, Owner: repoKey.Owner, Name: repoKey.Name}); err != nil {
+			t.Fatalf("PutRepo: %v", err)
+		}
 
 		var toolResult string
 		runCase(t, "updateverifyfail", repoURL, "run-vfail", baseSHA, "echo test failed >&2; exit 1", workDir, true,
 			func(string) (forge.Forge, error) { return fakeForge, nil },
-			nil,
+			stateStore,
 			toolCallReply("call-vfail", "update_pull_request", map[string]any{"number": 42}),
 			captureTool("call-vfail", &toolResult),
 		)
@@ -3737,6 +3764,27 @@ func TestReconcile_UpdatePullRequest(t *testing.T) {
 		}
 		if gotTip := runGit(t, bareDir, "rev-parse", "refs/heads/"+branch); gotTip != oldTip {
 			t.Errorf("remote branch moved to %s despite verify failure, want %s", gotTip, oldTip)
+		}
+		events, err := stateStore.ReadEvents(t.Context(), repoKey, "run-vfail")
+		if err != nil {
+			t.Fatalf("ReadEvents: %v", err)
+		}
+		var sawVerifyFailed bool
+		for _, ev := range events {
+			if ev.Kind != "verify_failed" {
+				continue
+			}
+			sawVerifyFailed = true
+			m, _ := ev.Data.(map[string]any)
+			tail, _ := m["tail"].(string)
+			logName, _ := m["logFile"].(string)
+			body := readLog(t, stateStore, repoKey, "run-vfail", logName)
+			if !strings.Contains(tail, "test failed") || !strings.Contains(body, "test failed") {
+				t.Errorf("verify_failed tail=%q log=%q, want 'test failed'", tail, body)
+			}
+		}
+		if !sawVerifyFailed {
+			t.Errorf("events = %+v, want verify_failed event", events)
 		}
 	})
 

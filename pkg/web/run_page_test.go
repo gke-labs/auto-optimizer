@@ -364,3 +364,44 @@ func TestRenderRunPage_EventOutput(t *testing.T) {
 		t.Errorf("event-output details count = %d, want 2", got)
 	}
 }
+
+func TestRenderRunPage_EventLogLink(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ts := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	runID := "20261126T120000Z-ver"
+	data := RunPageData{
+		Run: &state.Run{
+			ID:       runID,
+			Repo:     state.RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"},
+			GoalName: "verify-goal",
+			Phase:    state.PhaseVerifyFailed,
+		},
+		Events: []state.Event{
+			{Time: ts, Phase: state.PhaseSelecting, Kind: "verify_failed", Data: map[string]any{"tail": "FAIL\n", "logFile": "verify-1.log"}},
+			{Time: ts.Add(time.Second), Phase: state.PhaseSelecting, Kind: "verify_passed", Data: map[string]any{"logFile": "verify-2.log"}},
+			{Time: ts.Add(2 * time.Second), Phase: state.PhaseSelecting, Kind: "verify_passed", Data: map[string]any{"exitCode": 0}},
+			{Time: ts.Add(3 * time.Second), Phase: state.PhaseSelecting, Kind: "verify_failed", Data: map[string]any{"logFile": "../events.jsonl"}},
+			{Time: ts.Add(4 * time.Second), Phase: state.PhaseSelecting, Kind: "verify_failed", Data: map[string]any{"logFile": 42}},
+		},
+	}
+
+	if err := RenderRunPage(t.Context(), rec, data); err != nil {
+		t.Fatalf("RenderRunPage: %v", err)
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		`href="/runs/` + runID + `/logs/verify-1.log">Full log</a>`,
+		`href="/runs/` + runID + `/logs/verify-2.log">Full log</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("rendered page missing %q\nbody:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "../events.jsonl") {
+		t.Errorf("rendered page must not link invalid logFile:\n%s", body)
+	}
+	if got := strings.Count(body, ">Full log</a>"); got != 2 {
+		t.Errorf("Full log link count = %d, want 2", got)
+	}
+}

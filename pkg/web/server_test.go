@@ -2254,3 +2254,73 @@ func TestGetRun_SessionTreeWithStatusAndTranscriptLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_GetRunLog(t *testing.T) {
+	ctx := t.Context()
+	repoKey := state.RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
+	runID := "20261126T120000Z-abcd"
+	logName := "verify-20261126T120001.000000000Z.log"
+	logContent := "=== RUN TestFoo\n<script>alert(1)</script>\n--- FAIL: TestFoo\n"
+
+	store := state.NewFileStore(t.TempDir())
+	if err := store.AppendEvent(ctx, repoKey, runID, state.Event{Kind: "verify_failed", Message: "secret-event-marker"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	f, err := store.CreateRunLog(ctx, repoKey, runID, logName)
+	if err != nil {
+		t.Fatalf("CreateRunLog: %v", err)
+	}
+	if _, err := f.Write([]byte(logContent)); err != nil {
+		t.Fatalf("writing log: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing log: %v", err)
+	}
+
+	kubeClient := setupFakeKubeClient(t)
+	if err := createHeroRun(ctx, kubeClient, &state.Run{ID: runID, Repo: repoKey, GoalName: "bench", Phase: state.PhaseVerifyFailed}, ""); err != nil {
+		t.Fatalf("createHeroRun: %v", err)
+	}
+	srv, err := NewServer(&fakeSessionService{}, store, nil, ServerOptions{KubeClient: kubeClient, Namespace: session.DefaultNamespace})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	t.Run("serves full log", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/runs/"+runID+"/logs/"+logName, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+			t.Errorf("Content-Type = %q, want %q", got, "text/plain; charset=utf-8")
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("X-Content-Type-Options = %q, want %q", got, "nosniff")
+		}
+		if got := rec.Body.String(); got != logContent {
+			t.Errorf("body = %q, want %q", got, logContent)
+		}
+	})
+
+	for _, tc := range []struct{ name, path string }{
+		{"missing log", "/runs/" + runID + "/logs/missing.log"},
+		{"missing run", "/runs/20261126T120000Z-9999/logs/" + logName},
+		{"invalid run id", "/runs/not-a-run-id/logs/" + logName},
+		{"traversal slash", "/runs/" + runID + "/logs/../events.jsonl"},
+		{"traversal encoded", "/runs/" + runID + "/logs/..%2Fevents.jsonl"},
+		{"dotdot segment", "/runs/" + runID + "/logs/.."},
+		{"hidden file", "/runs/" + runID + "/logs/.hidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s status = %d, want 404 (body=%q)", tc.path, rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "secret-event-marker") {
+				t.Errorf("GET %s leaked events.jsonl content", tc.path)
+			}
+		})
+	}
+}

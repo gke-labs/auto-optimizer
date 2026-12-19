@@ -17,6 +17,7 @@ package run
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -1188,8 +1189,9 @@ func TestRunWorkflow_Selecting_Success(t *testing.T) {
 		kinds = append(kinds, e.Kind)
 		if e.Kind == "verify_passed" {
 			m, ok := e.Data.(map[string]any)
-			if !ok || m["exitCode"] != float64(0) || m["tail"] != "ok\n" {
-				t.Errorf("verify_passed data = %#v, want exitCode=0 tail=%q", e.Data, "ok\n")
+			logName, _ := m["logFile"].(string)
+			if !ok || m["exitCode"] != float64(0) || m["tail"] != "ok\n" || readRunLog(t, store, repo.Key(), runID, logName) != "ok\n" {
+				t.Errorf("verify_passed data = %#v, want exitCode=0 tail=%q and matching logFile", e.Data, "ok\n")
 			}
 		}
 	}
@@ -1498,8 +1500,12 @@ func TestRunWorkflow_Selecting_VerifyOutcomes(t *testing.T) {
 					if wf.end.Data["tail"] != tc.wantTail {
 						t.Errorf("tail = %q, want %q", wf.end.Data["tail"], tc.wantTail)
 					}
-				} else if tc.wantExitCode == 0 && wf.end.Data != nil {
-					t.Errorf("data = %#v, want nil", wf.end.Data)
+				} else if _, hasTail := wf.end.Data["tail"]; hasTail {
+					t.Errorf("unexpected tail in data: %#v", wf.end.Data)
+				}
+				logName, _ := wf.end.Data["logFile"].(string)
+				if got := readRunLog(t, store, repo.Key(), run.ID, logName); got != tc.wantTail {
+					t.Errorf("verify log content = %q, want %q", got, tc.wantTail)
 				}
 			} else if wf.run.ErrorKind != tc.wantKind || !strings.Contains(wf.run.Error, tc.wantSubstr) {
 				t.Errorf("ErrorKind/Error = %q/%q, want kind=%q msg containing %q", wf.run.ErrorKind, wf.run.Error, tc.wantKind, tc.wantSubstr)
@@ -3141,14 +3147,22 @@ func TestOrchestrator_OpenPullRequestForSession(t *testing.T) {
 		t.Fatalf("ReadEvents: %v", err)
 	}
 	var kinds []string
+	verifyLogs := map[string]string{}
 	for _, ev := range events {
 		kinds = append(kinds, ev.Kind)
+		if m, ok := ev.Data.(map[string]any); ok && (ev.Kind == "verify_failed" || ev.Kind == "verify_passed") {
+			verifyLogs[ev.Kind], _ = m["logFile"].(string)
+		}
 	}
 	for _, want := range []string{"verify_failed", "verify_passed", "commits_exported", "branch_pushed", "pull_request_opened"} {
 		if !strings.Contains(strings.Join(kinds, ","), want) {
 			t.Errorf("events %v missing %q", kinds, want)
 		}
 	}
+	if verifyLogs["verify_failed"] == verifyLogs["verify_passed"] || readRunLog(t, store, repo.Key(), runID, verifyLogs["verify_failed"]) != "FAIL TestInline\n" {
+		t.Errorf("verifyLogs = %#v, want distinct log files with verify_failed output", verifyLogs)
+	}
+	_ = readRunLog(t, store, repo.Key(), runID, verifyLogs["verify_passed"])
 
 	// Reusing an existing open PR preserves the already-recorded PRTitle/PRBody,
 	// and persisting works even if the caller's context was just canceled.
@@ -3373,4 +3387,21 @@ func TestRunWorkflow_Working_PublishedPR_SucceedsOnTerminalOutcomes(t *testing.T
 			}
 		})
 	}
+}
+
+func readRunLog(t *testing.T, store state.Store, key state.RepoKey, runID, logName string) string {
+	t.Helper()
+	if logName == "" {
+		t.Fatalf("expected non-empty logFile name for run %s", runID)
+	}
+	rc, err := store.OpenRunLog(t.Context(), key, runID, logName)
+	if err != nil {
+		t.Fatalf("OpenRunLog(%q): %v", logName, err)
+	}
+	body, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(%q): %v", logName, err)
+	}
+	return string(body)
 }

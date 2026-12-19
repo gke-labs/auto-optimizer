@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1013,5 +1014,52 @@ func TestFileStore_PutRepoRejectsEmbeddedCredentials(t *testing.T) {
 				t.Errorf("GetRepo after rejected PutRepo: got err=%v, want ErrNotFound", err)
 			}
 		})
+	}
+}
+
+func TestFileStore_RunLogs(t *testing.T) {
+	ctx := t.Context()
+	store := NewFileStore(t.TempDir())
+	key := RepoKey{Host: "github.com", Owner: "gke-labs", Name: "auto-optimizer"}
+	runID, at := "20261123T100000Z-0001", time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
+
+	name1, w1, err := CreateUniqueRunLog(ctx, store, key, runID, "verify", at)
+	if err != nil {
+		t.Fatalf("CreateUniqueRunLog: %v", err)
+	}
+	if _, err := io.WriteString(w1, "line 1\nline 2\n"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := store.CreateRunLog(ctx, key, runID, name1); !errors.Is(err, os.ErrExist) {
+		t.Errorf("duplicate CreateRunLog err = %v, want os.ErrExist", err)
+	}
+	name2, w2, err := CreateUniqueRunLog(ctx, store, key, runID, "verify", at)
+	if err != nil || name2 == name1 {
+		t.Fatalf("second CreateUniqueRunLog = (%q, %v), want distinct name", name2, err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("Close second log: %v", err)
+	}
+
+	r, err := store.OpenRunLog(ctx, key, runID, name1)
+	if err != nil {
+		t.Fatalf("OpenRunLog: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil || string(got) != "line 1\nline 2\n" {
+		t.Errorf("OpenRunLog = (%q, %v), want %q", string(got), err, "line 1\nline 2\n")
+	}
+	if _, err := store.OpenRunLog(ctx, key, runID, "missing.log"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("OpenRunLog missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := store.CreateRunLog(ctx, key, runID, "../escape.log"); err == nil {
+		t.Errorf("CreateRunLog bad name = nil, want error")
+	}
+	if _, err := store.OpenRunLog(ctx, key, "../escape", name1); err == nil {
+		t.Errorf("OpenRunLog bad runID = nil, want error")
 	}
 }
