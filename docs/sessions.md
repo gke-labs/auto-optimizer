@@ -30,7 +30,7 @@ The session implementation was forked from `examples/sandboxed-tools` in the [ku
    - Asymmetric authentication (`ed25519`):
      - **Signing key**: The control plane (both `ao serve` and the `ao` CLI) loads or generates a 64-byte raw ed25519 signing key at `<state-dir>/sandbox-signing-key` with `0600` permissions. The private key remains exclusively in control plane memory and on its local state disk; it is never transmitted over the network or stored in Kubernetes Secret resources.
      - **Public key and audience injection**: `CreateSandbox` passes only the base64-encoded public key via `--auth-public-key` and the target audience via `--auth-audience=<namespace>/<sandbox-name>` to `sandboxd` in the pod template args. No Kubernetes Secret is created, and the control plane's ServiceAccount has no RBAC permissions for Secrets in its namespace.
-     - **Per-call signed tokens**: For every gRPC call to `sandboxd`, the client interceptor mints a fresh token signed by the control plane's private key in `v1.<base64url(payload)>.<base64url(signature)>` format. The payload carries the target `aud` (`<namespace>/<sandbox-name>`), issuance time `iat`, and expiration `exp` with a 5-minute token lifetime.
+     - **Per-call signed tokens**: For every gRPC call to `sandboxd`, the client interceptor mints a fresh token signed by the control plane's private key in `v1.<base64url(payload)>.<base64url(signature)>` format. The payload carries the target `aud` (`<namespace>/<sandbox-name>`), issuance time `iat`, expiration `exp` with a 5-minute token lifetime, and a random `nonce`.
      - **Captured token scope**:
        - *What it can do*: Within its 5-minute lifetime, a captured token can only invoke gRPC operations on the specific sandbox instance matching its audience claim (`<namespace>/<sandbox-name>`).
        - *What it cannot do*: It cannot authenticate against any other sandbox (mismatched audience is rejected by sandboxd), cannot be used after the 5-minute validity window expires, cannot be used to forge new tokens (which requires the private signing key), and cannot access the Kubernetes API or any control plane Secrets.
@@ -78,11 +78,16 @@ export GEMINI_API_KEY="your-api-key"
 
 ### 5. Using the `geminicli` Toolset
 
-To use the gemini-cli tool surface (`read_file`, `read_many_files`, `write_file`, `replace`, `grep_search`, `glob`, `list_directory`, `run_shell_command`):
+To use the gemini-cli tool surface (`read_file`, `read_many_files`, `write_file`, `replace`, `grep_search`, `glob`, `list_directory`, `run_shell_command`), pass `--image` or set `SANDBOX_IMAGE` to the toolbox image that `./dev/tasks/test-e2e` loads into kind:
 
 ```bash
-./bin/ao session run --session my-session --toolset geminicli
+./bin/ao session run \
+  --session my-session \
+  --toolset geminicli \
+  --image auto-optimizer.local/geminicli-toolbox:dev
 ```
+
+Without `--image` or `SANDBOX_IMAGE`, the `geminicli` toolset defaults to `geminicli-toolbox:latest`. No public registry hosts that image, and `./dev/tasks/test-e2e` loads `auto-optimizer.local/geminicli-toolbox:dev` instead.
 
 ## Running the Session API Server (`ao serve`)
 
