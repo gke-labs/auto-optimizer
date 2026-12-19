@@ -17,8 +17,12 @@ package session
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,6 +229,152 @@ func TestFileStoreListSessions(t *testing.T) {
 	}
 	if list[1].Name != "sess2" || list[1].MessageCount != 0 || list[1].Metadata.Parent != "sess1" {
 		t.Errorf("list[1] = %+v, want sess2 with 0 messages", list[1])
+	}
+}
+
+func TestFileStoreNewSession_Concurrent(t *testing.T) {
+	const (
+		iterations = 25
+		workers    = 16
+	)
+
+	ctx := t.Context()
+	root := t.TempDir()
+	store := NewFileStore(root)
+	createdAt := time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC)
+
+	for iter := range iterations {
+		sessionID := fmt.Sprintf("concurrent%02d", iter)
+		start := make(chan struct{})
+		stopReader := make(chan struct{})
+
+		errs := make([]error, workers)
+		var readErr error
+		var seenMeta []Metadata
+
+		var readerWG, writerWG sync.WaitGroup
+		readerWG.Go(func() {
+			<-start
+			for {
+				_, meta, err := store.LoadSession(ctx, sessionID)
+				if err != nil {
+					if !errors.Is(err, ErrNotFound) && readErr == nil {
+						readErr = err
+					}
+				} else if meta != nil {
+					seenMeta = append(seenMeta, *meta)
+				}
+				select {
+				case <-stopReader:
+					return
+				default:
+				}
+			}
+		})
+
+		for i := range workers {
+			writerWG.Go(func() {
+				<-start
+				errs[i] = store.NewSession(ctx, sessionID, Metadata{
+					RunID:     fmt.Sprintf("run-%02d", i),
+					Toolset:   "basic",
+					CreatedAt: createdAt,
+				})
+			})
+		}
+
+		close(start)
+		writerWG.Wait()
+		close(stopReader)
+		readerWG.Wait()
+
+		if readErr != nil {
+			t.Fatalf("iter %d: concurrent LoadSession observed partial metadata: %v", iter, readErr)
+		}
+
+		winner := -1
+		for i, err := range errs {
+			if err == nil {
+				if winner != -1 {
+					t.Fatalf("iter %d: multiple workers succeeded (%d and %d)", iter, winner, i)
+				}
+				winner = i
+			} else if !strings.Contains(err.Error(), "already exists") {
+				t.Fatalf("iter %d worker %d: unexpected error: %v", iter, i, err)
+			}
+		}
+		if winner == -1 {
+			t.Fatalf("iter %d: no worker succeeded", iter)
+		}
+
+		wantMeta := Metadata{RunID: fmt.Sprintf("run-%02d", winner), Toolset: "basic", CreatedAt: createdAt}
+		for _, got := range seenMeta {
+			if diff := cmp.Diff(wantMeta, got); diff != "" {
+				t.Fatalf("iter %d: concurrent LoadSession metadata mismatch (-want +got):\n%s", iter, diff)
+			}
+		}
+		_, gotMeta, err := store.LoadSession(ctx, sessionID)
+		if err != nil {
+			t.Fatalf("iter %d: final LoadSession failed: %v", iter, err)
+		}
+		if diff := cmp.Diff(wantMeta, *gotMeta); diff != "" {
+			t.Fatalf("iter %d: final LoadSession metadata mismatch (-want +got):\n%s", iter, diff)
+		}
+
+		info, err := os.Stat(store.metadataPath(sessionID))
+		if err != nil {
+			t.Fatalf("iter %d: Stat metadata.json: %v", iter, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Fatalf("iter %d: metadata file mode = %o, want 0600", iter, perm)
+		}
+		assertDirEntries(t, filepath.Join(root, sessionID), []string{"metadata.json", "sessions"})
+	}
+}
+
+func TestFileStoreNewSession_PublishFailure(t *testing.T) {
+	ctx := t.Context()
+	store := NewFileStore(t.TempDir())
+
+	sessionID := "dangling"
+	metaPath := store.metadataPath(sessionID)
+	sessionDir := filepath.Dir(metaPath)
+	if err := os.MkdirAll(sessionDir, 0700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	target := filepath.Join(sessionDir, "missing-target")
+	if err := os.Symlink(target, metaPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	err := store.NewSession(ctx, sessionID, Metadata{
+		RunID:     "run-1",
+		CreatedAt: time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC),
+	})
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("NewSession on dangling symlink = %v, want 'already exists'", err)
+	}
+	if gotTarget, err := os.Readlink(metaPath); err != nil || gotTarget != target {
+		t.Errorf("Readlink(%s) = (%q, %v), want (%q, nil)", metaPath, gotTarget, err, target)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Stat(%s) = %v, want os.ErrNotExist", target, err)
+	}
+	assertDirEntries(t, sessionDir, []string{"metadata.json", "sessions"})
+}
+
+func TestFileStoreAppendMessages_Empty(t *testing.T) {
+	ctx := t.Context()
+	store := NewFileStore(t.TempDir())
+
+	if err := store.AppendMessages(ctx, "Not Valid"); err == nil {
+		t.Error("AppendMessages with invalid session name should fail even with no messages")
+	}
+	if err := store.AppendMessages(ctx, "emptysess"); err != nil {
+		t.Fatalf("AppendMessages with no messages: %v", err)
+	}
+	if _, _, err := store.LoadSession(ctx, "emptysess"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("LoadSession after empty AppendMessages = %v, want ErrNotFound", err)
 	}
 }
 

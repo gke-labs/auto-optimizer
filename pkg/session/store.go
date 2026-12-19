@@ -206,8 +206,8 @@ func (s *FileStore) loadMetadata(ctx context.Context, sessionID string) (*Metada
 	return &metadata, nil
 }
 
-// NewSession creates a new session and writes its metadata file. It returns an
-// error if a session with the given ID already exists.
+// NewSession creates a new session and writes its metadata file atomically. It
+// returns an error if a session with the given ID already exists.
 func (s *FileStore) NewSession(ctx context.Context, sessionID string, metadata Metadata) error {
 	log := scoped.Log(ctx)
 
@@ -234,25 +234,11 @@ func (s *FileStore) NewSession(ctx context.Context, sessionID string, metadata M
 
 	p := s.metadataPath(sessionID)
 	log.V(2).Info("saving session metadata", "path", p)
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		if os.IsExist(err) {
+	if err := writeFileExclusive(p, data); err != nil {
+		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("session %q already exists", sessionID)
 		}
-		return fmt.Errorf("failed to create session metadata %s: %w", p, err)
-	}
-	if _, err := f.Write(data); err != nil {
-		closeErr := f.Close()
-		if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
-			log.V(2).Info("failed to remove session metadata on write error", "error", rmErr)
-		}
-		return fmt.Errorf("failed to write session metadata %s (close error: %v): %w", p, closeErr, err)
-	}
-	if err := f.Close(); err != nil {
-		if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
-			log.V(2).Info("failed to remove session metadata on close error", "error", rmErr)
-		}
-		return fmt.Errorf("failed to close session metadata %s: %w", p, err)
+		return fmt.Errorf("failed to write session metadata %s: %w", p, err)
 	}
 	return nil
 }
@@ -301,6 +287,9 @@ func (s *FileStore) AppendMessages(ctx context.Context, sessionID string, messag
 	if err := ValidateSessionName(sessionID); err != nil {
 		return err
 	}
+	if len(messages) == 0 {
+		return nil
+	}
 
 	if err := s.ensureDir(sessionID); err != nil {
 		return err
@@ -326,9 +315,12 @@ func (s *FileStore) AppendMessages(ctx context.Context, sessionID string, messag
 	}
 	if _, err := b.WriteTo(file); err != nil {
 		closeErr := file.Close()
-		return fmt.Errorf("failed to write messages to session file %s (close error: %v): %w", p, closeErr, err)
+		return errors.Join(fmt.Errorf("failed to write messages to session file %s: %w", p, err), closeErr)
 	}
-
+	if err := file.Sync(); err != nil {
+		closeErr := file.Close()
+		return errors.Join(fmt.Errorf("failed to sync session file %s: %w", p, err), closeErr)
+	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("failed to close session file %s: %w", p, err)
 	}
