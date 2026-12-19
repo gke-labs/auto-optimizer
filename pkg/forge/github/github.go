@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,7 +33,6 @@ import (
 
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
-	"github.com/gke-labs/auto-optimizer/pkg/state"
 )
 
 const (
@@ -244,27 +244,112 @@ func (f *Forge) DefaultBranch(ctx context.Context, repoURL string) (string, erro
 	return r.DefaultBranch(ctx, repoURL)
 }
 
-func parseRepo(repoURL string) (owner, name string, err error) {
-	key, err := state.ParseRepoURL(repoURL)
-	if err == nil && key.Owner != "" && key.Name != "" && key.Owner != "_" {
-		return key.Owner, key.Name, nil
+func isValidGitHubSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHost(s string) bool {
+	if s == "" || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func splitOwnerName(p string) (string, string, error) {
+	p = strings.TrimSuffix(p, "/")
+	parts := strings.Split(p, "/")
+	if len(parts) != 2 {
+		return "", "", errors.New("repository URL path must have owner and repository name")
+	}
+	owner := parts[0]
+	name := strings.TrimSuffix(parts[1], ".git")
+	if !isValidGitHubSegment(owner) || !isValidGitHubSegment(name) {
+		return "", "", errors.New("repository URL contains invalid owner or repository name")
+	}
+	return owner, name, nil
+}
+
+func parseRepo(repoURL string) (string, string, error) {
+	trimmed := strings.TrimSpace(repoURL)
+	if trimmed == "" {
+		return "", "", errors.New("repository URL cannot be empty")
 	}
 
-	trimmed := strings.TrimSpace(repoURL)
-	trimmed = strings.TrimPrefix(trimmed, "https://")
-	trimmed = strings.TrimPrefix(trimmed, "http://")
-	trimmed = strings.TrimPrefix(trimmed, "github.com/")
-	trimmed = strings.TrimPrefix(trimmed, "git@github.com:")
-	trimmed = strings.TrimSuffix(trimmed, ".git")
-	trimmed = strings.Trim(trimmed, "/")
-	parts := strings.Split(trimmed, "/")
-	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-		return parts[0], parts[1], nil
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return "", "", errors.New("parsing repository URL: invalid URL")
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "git":
+			if u.User != nil {
+				return "", "", errors.New("repository URL must not contain embedded credentials")
+			}
+		case "ssh":
+			if u.User != nil {
+				if _, hasPassword := u.User.Password(); hasPassword {
+					return "", "", errors.New("repository URL must not contain embedded credentials")
+				}
+			}
+		default:
+			return "", "", fmt.Errorf("unsupported repository URL scheme %q", u.Scheme)
+		}
+		if u.Hostname() == "" {
+			return "", "", errors.New("repository URL must include a host")
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", "", errors.New("repository URL must not contain query parameters or fragments")
+		}
+		if u.RawPath != "" {
+			return "", "", errors.New("repository URL path must not contain percent-encoded delimiters")
+		}
+		return splitOwnerName(strings.TrimPrefix(u.EscapedPath(), "/"))
 	}
-	if err != nil {
-		return "", "", fmt.Errorf("parsing repository URL %q: %w", repoURL, err)
+
+	if atIdx := strings.Index(trimmed, "@"); atIdx >= 0 {
+		userPart := trimmed[:atIdx]
+		rest := trimmed[atIdx+1:]
+		colonIdx := strings.Index(rest, ":")
+		if userPart == "" || strings.ContainsAny(userPart, ":/\\") {
+			return "", "", errors.New("repository URL must not contain embedded credentials")
+		}
+		if colonIdx <= 0 || !isValidHost(rest[:colonIdx]) {
+			return "", "", errors.New("invalid repository URL")
+		}
+		return splitOwnerName(strings.TrimPrefix(rest[colonIdx+1:], "/"))
 	}
-	return "", "", fmt.Errorf("could not derive owner and name from repository URL %q", repoURL)
+
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, ":") {
+		return "", "", errors.New("invalid GitHub repository URL")
+	}
+	p := strings.TrimSuffix(trimmed, "/")
+	parts := strings.Split(p, "/")
+	if len(parts) == 3 {
+		if !isValidHost(parts[0]) || !strings.Contains(parts[0], ".") {
+			return "", "", errors.New("invalid GitHub repository URL")
+		}
+		return splitOwnerName(parts[1] + "/" + parts[2])
+	}
+	return splitOwnerName(p)
 }
 
 func (f *Forge) updateRateLimit(ctx context.Context, resp *http.Response) {
