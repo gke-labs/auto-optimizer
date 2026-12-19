@@ -156,7 +156,7 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 	}
 	f, err := p.forgeFor(repoURL)
 	if err != nil {
-		return fmt.Errorf("resolving forge for %s: %w", repoURL, err)
+		return fmt.Errorf("resolving forge for %s: %w", redactRepoURL(repoURL), err)
 	}
 	creator, ok := f.(ChangeRequestCreator)
 	if !ok {
@@ -164,7 +164,7 @@ func (p *PRPoller) PollRepo(ctx context.Context, repoURL string) error {
 	}
 	prs, err := creator.ListPullRequests(ctx, repoURL, "")
 	if err != nil {
-		return fmt.Errorf("listing pull requests for %s: %w", repoURL, err)
+		return fmt.Errorf("listing pull requests for %s: %w", redactRepoURL(repoURL), err)
 	}
 	now := p.clock().UTC()
 	snaps := make(map[int]PRSnapshot, len(prs))

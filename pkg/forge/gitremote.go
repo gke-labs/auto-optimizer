@@ -64,6 +64,62 @@ type httpCacheEntry struct {
 	defaultBranch string
 }
 
+type httpBasicAuth struct {
+	username string
+	password string
+	set      bool
+}
+
+func (a httpBasicAuth) transportAuth() transport.AuthMethod {
+	if !a.set {
+		return nil
+	}
+	return &githttp.BasicAuth{Username: a.username, Password: a.password}
+}
+
+// redactRepoURL strips embedded userinfo from repoURL so credentials do not
+// appear in errors, logs, or cache keys.
+func redactRepoURL(repoURL string) string {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		schemeIdx := strings.Index(repoURL, "://")
+		if schemeIdx == -1 {
+			return repoURL
+		}
+		rest := repoURL[schemeIdx+3:]
+		authority, suffix := rest, ""
+		if i := strings.IndexAny(rest, "/?#"); i != -1 {
+			authority, suffix = rest[:i], rest[i:]
+		}
+		atIdx := strings.LastIndex(authority, "@")
+		if atIdx == -1 {
+			return repoURL
+		}
+		return repoURL[:schemeIdx+3] + authority[atIdx+1:] + suffix
+	}
+	if u.User != nil {
+		u.User = nil
+		return u.String()
+	}
+	return repoURL
+}
+
+// splitHTTPCredentials removes embedded userinfo from an HTTP or HTTPS repoURL
+// and returns the cleaned URL along with any extracted username and password.
+func splitHTTPCredentials(repoURL string) (cleanURL, username, password string, hasCreds bool) {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return redactRepoURL(repoURL), "", "", false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User == nil {
+		return repoURL, "", "", false
+	}
+	username = u.User.Username()
+	password, _ = u.User.Password()
+	u.User = nil
+	return u.String(), username, password, true
+}
+
 // GitRemote implements Forge and PushCredentialer. For http:// and https:// remotes,
 // ref advertisement (ListRefs and DefaultBranch) is executed over smart HTTP using net/http,
 // supporting Git protocol v2 with v0 fallback, conditional requests with ETags, and
@@ -131,14 +187,15 @@ func (g *GitRemote) PushCredentials(repoURL string) (username, password string) 
 	return g.username, g.password
 }
 
-func (g *GitRemote) auth() transport.AuthMethod {
+func (g *GitRemote) prepareRemote(repoURL string) (cleanURL, safeURL string, auth httpBasicAuth) {
+	cleanURL, urlUser, urlPass, hasURLCreds := splitHTTPCredentials(repoURL)
+	safeURL = redactRepoURL(cleanURL)
 	if g.username != "" || g.password != "" {
-		return &githttp.BasicAuth{
-			Username: g.username,
-			Password: g.password,
-		}
+		auth = httpBasicAuth{username: g.username, password: g.password, set: true}
+	} else if hasURLCreds {
+		auth = httpBasicAuth{username: urlUser, password: urlPass, set: true}
 	}
-	return nil
+	return cleanURL, safeURL, auth
 }
 
 func isHTTPURL(repoURL string) bool {
@@ -182,7 +239,7 @@ func (g *GitRemote) DefaultBranch(ctx context.Context, repoURL string) (string, 
 			return "", err
 		}
 		if defaultBranch == "" {
-			return "", fmt.Errorf("remote %s has no HEAD symref", repoURL)
+			return "", fmt.Errorf("remote %s has no HEAD symref", redactRepoURL(repoURL))
 		}
 		return defaultBranch, nil
 	}
@@ -190,16 +247,17 @@ func (g *GitRemote) DefaultBranch(ctx context.Context, repoURL string) (string, 
 }
 
 func (g *GitRemote) listRefsGoGit(ctx context.Context, repoURL string) (map[string]string, error) {
+	cleanURL, safeURL, auth := g.prepareRemote(repoURL)
 	rem := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{repoURL},
+		URLs: []string{cleanURL},
 	})
 
 	refs, err := rem.ListContext(ctx, &git.ListOptions{
-		Auth: g.auth(),
+		Auth: auth.transportAuth(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("listing remote refs for %s: %w", repoURL, err)
+		return nil, fmt.Errorf("listing remote refs for %s: %w", safeURL, err)
 	}
 
 	result := make(map[string]string, len(refs))
@@ -213,16 +271,17 @@ func (g *GitRemote) listRefsGoGit(ctx context.Context, repoURL string) (map[stri
 }
 
 func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (string, error) {
+	cleanURL, safeURL, auth := g.prepareRemote(repoURL)
 	rem := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{repoURL},
+		URLs: []string{cleanURL},
 	})
 
 	refs, err := rem.ListContext(ctx, &git.ListOptions{
-		Auth: g.auth(),
+		Auth: auth.transportAuth(),
 	})
 	if err != nil {
-		return "", fmt.Errorf("querying default branch for %s: %w", repoURL, err)
+		return "", fmt.Errorf("querying default branch for %s: %w", safeURL, err)
 	}
 
 	for _, ref := range refs {
@@ -234,7 +293,7 @@ func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (str
 		}
 	}
 
-	return "", fmt.Errorf("remote %s has no HEAD symref", repoURL)
+	return "", fmt.Errorf("remote %s has no HEAD symref", safeURL)
 }
 
 // FetchTree performs a depth-1 in-memory fetch of the commit and returns its tree as an fs.FS.
@@ -242,20 +301,21 @@ func (g *GitRemote) defaultBranchGoGit(ctx context.Context, repoURL string) (str
 // blobs outside the prefix are skipped without reading their contents. If prefix is empty,
 // all files in the tree are fetched.
 func (g *GitRemote) FetchTree(ctx context.Context, repoURL string, commit string, prefix string) (fs.FS, error) {
+	cleanURL, safeURL, auth := g.prepareRemote(repoURL)
 	storer := memory.NewStorage()
 	r, err := git.CloneContext(ctx, storer, nil, &git.CloneOptions{
-		URL:   repoURL,
+		URL:   cleanURL,
 		Depth: 1,
-		Auth:  g.auth(),
+		Auth:  auth.transportAuth(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("cloning %s: %w", repoURL, err)
+		return nil, fmt.Errorf("cloning %s: %w", safeURL, err)
 	}
 
 	commitHash := plumbing.NewHash(commit)
 	cObj, err := r.CommitObject(commitHash)
 	if err != nil {
-		return nil, fmt.Errorf("resolving commit %s in %s: %w", commit, repoURL, err)
+		return nil, fmt.Errorf("resolving commit %s in %s: %w", commit, safeURL, err)
 	}
 
 	tree, err := cObj.Tree()
@@ -408,7 +468,7 @@ func isV2UnsupportedStatus(statusCode int) bool {
 // requires version negotiation on first contact. Once the server is known to support
 // protocol v2, discovery is skipped after the first success and later polls go straight
 // to the ls-refs POST, saving a round trip.
-func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL, repoURL string, timeout time.Duration, cached httpCacheEntry, hasCached bool) (map[string]string, string, int, error) {
+func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL, repoURL string, auth httpBasicAuth, timeout time.Duration, cached httpCacheEntry, hasCached bool) (map[string]string, string, int, error) {
 	var postBuf bytes.Buffer
 	if err := writePktLine(&postBuf, "command=ls-refs\n"); err != nil {
 		return nil, "", 0, err
@@ -444,8 +504,8 @@ func (g *GitRemote) postLsRefs(ctx context.Context, client *http.Client, baseURL
 	postReq.Header.Set("Content-Type", "application/x-git-upload-pack-request")
 	postReq.Header.Set("Accept", "application/x-git-upload-pack-result")
 	postReq.Header.Set("User-Agent", gitUserAgent)
-	if g.username != "" || g.password != "" {
-		postReq.SetBasicAuth(g.username, g.password)
+	if auth.set {
+		postReq.SetBasicAuth(auth.username, auth.password)
 	}
 	if hasCached && cached.etag != "" {
 		postReq.Header.Set("If-None-Match", cached.etag)
@@ -538,7 +598,9 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 		timeout = defaultRequestTimeout
 	}
 
-	baseURL := strings.TrimRight(repoURL, "/")
+	cleanURL, safeURL, auth := g.prepareRemote(repoURL)
+	repoURL = safeURL
+	baseURL := strings.TrimRight(cleanURL, "/")
 	infoURL := baseURL + "/info/refs?service=git-upload-pack"
 
 	g.mu.Lock()
@@ -547,7 +609,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 	g.mu.Unlock()
 
 	if isV2 {
-		refs, defaultBranch, status, err := g.postLsRefs(ctx, client, baseURL, repoURL, timeout, cached, hasCached)
+		refs, defaultBranch, status, err := g.postLsRefs(ctx, client, baseURL, repoURL, auth, timeout, cached, hasCached)
 		if err == nil {
 			return copyRefs(refs), defaultBranch, nil
 		}
@@ -575,8 +637,8 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 	}
 	getReq.Header.Set("Git-Protocol", "version=2")
 	getReq.Header.Set("User-Agent", gitUserAgent)
-	if g.username != "" || g.password != "" {
-		getReq.SetBasicAuth(g.username, g.password)
+	if auth.set {
+		getReq.SetBasicAuth(auth.username, auth.password)
 	}
 	if hasCached && cached.etag != "" {
 		getReq.Header.Set("If-None-Match", cached.etag)
@@ -633,7 +695,7 @@ func (g *GitRemote) discoverSmartHTTP(ctx context.Context, repoURL string) (map[
 	}
 
 	if discoveredV2 {
-		refs, defaultBranch, _, err := g.postLsRefs(ctx, client, baseURL, repoURL, timeout, cached, hasCached)
+		refs, defaultBranch, _, err := g.postLsRefs(ctx, client, baseURL, repoURL, auth, timeout, cached, hasCached)
 		if err != nil {
 			return nil, "", err
 		}

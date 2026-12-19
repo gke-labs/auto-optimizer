@@ -97,9 +97,10 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 		return fmt.Errorf("initializing bare repository: %w", err)
 	}
 
+	cleanURL, urlUser, urlPass, hasURLCreds := splitHTTPCredentials(opts.RemoteURL)
 	rem, err := r.CreateRemote(&config.RemoteConfig{
 		Name: "origin",
-		URLs: []string{opts.RemoteURL},
+		URLs: []string{cleanURL},
 	})
 	if err != nil {
 		return fmt.Errorf("creating remote origin: %w", err)
@@ -113,6 +114,12 @@ func PushPackfile(ctx context.Context, opts PushPackfileOptions) error {
 				Username: username,
 				Password: password,
 			}
+		}
+	}
+	if auth == nil && hasURLCreds {
+		auth = &githttp.BasicAuth{
+			Username: urlUser,
+			Password: urlPass,
 		}
 	}
 
