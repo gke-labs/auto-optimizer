@@ -530,13 +530,37 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	return svcMgr.Run(ctx)
 }
 
+const grpcShutdownTimeout = 5 * time.Second
+
 func serveGRPC(grpcServer *grpc.Server, listener net.Listener) service.Func {
+	return serveGRPCWithTimeout(grpcServer, listener, grpcShutdownTimeout)
+}
+
+func serveGRPCWithTimeout(grpcServer *grpc.Server, listener net.Listener, shutdownTimeout time.Duration) service.Func {
 	return func(ctx context.Context) error {
 		stopDone := make(chan struct{})
+		var shutdownErr error
 		stop := context.AfterFunc(ctx, func() {
 			defer close(stopDone)
-			scoped.Log(ctx).Info("shutting down session server...")
-			grpcServer.GracefulStop()
+			log := scoped.Log(ctx)
+			log.Info("shutting down session server...")
+
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				grpcServer.GracefulStop()
+			}()
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			select {
+			case <-stopped:
+			case <-shutdownCtx.Done():
+				shutdownErr = fmt.Errorf("gRPC server graceful shutdown timed out after %s: %w", shutdownTimeout, shutdownCtx.Err())
+				log.Info("gRPC server graceful shutdown timed out; forcing stop", "timeout", shutdownTimeout)
+				grpcServer.Stop()
+				<-stopped
+			}
 		})
 
 		err := grpcServer.Serve(listener)
@@ -544,9 +568,9 @@ func serveGRPC(grpcServer *grpc.Server, listener net.Listener) service.Func {
 			<-stopDone
 		}
 		if errors.Is(err, grpc.ErrServerStopped) && ctx.Err() != nil {
-			return nil
+			err = nil
 		}
-		return err
+		return errors.Join(err, shutdownErr)
 	}
 }
 

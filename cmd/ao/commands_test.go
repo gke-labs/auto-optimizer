@@ -17,13 +17,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1214,6 +1218,17 @@ func TestSetupControllersWithManager(t *testing.T) {
 	}
 }
 
+type closeNotifyListener struct {
+	net.Listener
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (l *closeNotifyListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return l.Listener.Close()
+}
+
 func TestServeNetworkServices(t *testing.T) {
 	listenLoopback := func(t *testing.T) net.Listener {
 		t.Helper()
@@ -1223,6 +1238,52 @@ func TestServeNetworkServices(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = l.Close() })
 		return l
+	}
+
+	newHoldGRPCServer := func(t *testing.T) (*grpc.Server, <-chan struct{}, <-chan struct{}, func()) {
+		t.Helper()
+		inFlight, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		doRelease := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(doRelease)
+		srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			close(inFlight)
+			select {
+			case <-release:
+				return nil
+			case <-stream.Context().Done():
+				close(canceled)
+				return stream.Context().Err()
+			}
+		}))
+		return srv, inFlight, canceled, doRelease
+	}
+
+	startHoldRPC := func(t *testing.T, addr string) <-chan error {
+		t.Helper()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		rpcErr := make(chan error, 1)
+		go func() {
+			stream, err := conn.NewStream(t.Context(), &grpc.StreamDesc{ServerStreams: true}, "/test.Service/Hold")
+			if err != nil {
+				rpcErr <- err
+				return
+			}
+			if err := stream.CloseSend(); err != nil {
+				rpcErr <- err
+				return
+			}
+			if err := stream.RecvMsg(nil); !errors.Is(err, io.EOF) {
+				rpcErr <- err
+				return
+			}
+			rpcErr <- nil
+		}()
+		return rpcErr
 	}
 
 	t.Run("drains in-flight request on shutdown", func(t *testing.T) {
@@ -1277,6 +1338,60 @@ func TestServeNetworkServices(t *testing.T) {
 		}
 		if err := <-runDone; err != nil {
 			t.Fatalf("Run() = %v, want nil", err)
+		}
+	})
+
+	t.Run("drains in-flight gRPC RPC on shutdown", func(t *testing.T) {
+		grpcListener := &closeNotifyListener{Listener: listenLoopback(t), closed: make(chan struct{})}
+		grpcServer, inFlight, _, doRelease := newHoldGRPCServer(t)
+
+		svcMgr := service.NewManager()
+		svcMgr.Add("grpc-server", serveGRPC(grpcServer, grpcListener))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- svcMgr.Run(ctx) }()
+
+		rpcErr := startHoldRPC(t, grpcListener.Addr().String())
+		<-inFlight
+		cancel()
+		<-grpcListener.closed
+		select {
+		case err := <-runDone:
+			t.Fatalf("Run returned before in-flight gRPC RPC drained: %v", err)
+		default:
+		}
+
+		doRelease()
+		if err := <-rpcErr; err != nil {
+			t.Fatalf("gRPC RPC failed during drain: %v", err)
+		}
+		if err := <-runDone; err != nil {
+			t.Fatalf("Run() = %v, want nil", err)
+		}
+	})
+
+	t.Run("forces gRPC stop after shutdown timeout", func(t *testing.T) {
+		grpcListener := listenLoopback(t)
+		grpcServer, inFlight, canceled, _ := newHoldGRPCServer(t)
+
+		svcMgr := service.NewManager()
+		svcMgr.Add("grpc-server", serveGRPCWithTimeout(grpcServer, grpcListener, 0))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- svcMgr.Run(ctx) }()
+
+		rpcErr := startHoldRPC(t, grpcListener.Addr().String())
+		<-inFlight
+		cancel()
+
+		<-canceled
+		if err := <-runDone; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Run() = %v, want error wrapping %v", err, context.DeadlineExceeded)
+		}
+		if err := <-rpcErr; err == nil {
+			t.Fatal("expected stalled gRPC RPC to fail after forced stop, got nil")
 		}
 	})
 
