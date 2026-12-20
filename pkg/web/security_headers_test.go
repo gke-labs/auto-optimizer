@@ -130,7 +130,7 @@ func TestServer_SecurityHeaders(t *testing.T) {
 					form[k] = v
 				}
 				if tc.withCSRF {
-					form.Set(csrfFormField, "valid-csrf")
+					form.Set(auth.CSRFFormField, "valid-csrf")
 				}
 				req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(form.Encode()))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

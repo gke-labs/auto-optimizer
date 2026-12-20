@@ -28,10 +28,11 @@ import (
 	"github.com/go-logr/logr/funcr"
 
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
+	"github.com/gke-labs/auto-optimizer/pkg/web/auth"
 )
 
 func TestParseForm(t *testing.T) {
-	tok := "tok123"
+	const tok = "tok123"
 	srv := &Server{}
 
 	newPostReq := func(body string, cookie *http.Cookie) *http.Request {
@@ -44,53 +45,33 @@ func TestParseForm(t *testing.T) {
 	}
 
 	t.Run("good form", func(t *testing.T) {
-		body := url.Values{
-			csrfFormField: {tok},
-			"name":        {"  alpha  "},
-			"toolset":     {"expert"},
-		}.Encode()
-		req := newPostReq(body, &http.Cookie{Name: csrfCookieName, Value: tok})
-
+		body := url.Values{auth.CSRFFormField: {tok}, "name": {"  alpha  "}}.Encode()
 		var form struct {
-			Name    string `form:"name"`
-			Toolset string `form:"toolset"`
+			Name string `form:"name"`
 		}
-		if err := srv.parseForm(httptest.NewRecorder(), req, &form); err != nil {
+		if err := srv.parseForm(httptest.NewRecorder(), newPostReq(body, &http.Cookie{Name: csrfCookieName, Value: tok}), &form); err != nil {
 			t.Fatalf("parseForm: %v", err)
 		}
-		if form.Name != "alpha" || form.Toolset != "expert" {
-			t.Errorf("form = %+v, want alpha / expert", form)
+		if form.Name != "alpha" {
+			t.Errorf("form.Name = %q, want alpha", form.Name)
 		}
 	})
 
-	t.Run("empty struct", func(t *testing.T) {
-		body := url.Values{csrfFormField: {tok}}.Encode()
-		req := newPostReq(body, &http.Cookie{Name: csrfCookieName, Value: tok})
-
-		var form struct{}
-		if err := srv.parseForm(httptest.NewRecorder(), req, &form); err != nil {
-			t.Fatalf("parseForm: %v", err)
-		}
-	})
-
-	errorCases := []struct {
+	for _, tc := range []struct {
 		name    string
 		body    string
 		cookie  *http.Cookie
 		wantErr error
 	}{
-		{"missing token", "name=alpha", &http.Cookie{Name: csrfCookieName, Value: tok}, errBadToken},
-		{"wrong token", "csrf=wrong&name=alpha", &http.Cookie{Name: csrfCookieName, Value: tok}, errBadToken},
-		{"unknown field", "csrf=" + tok + "&name=alpha&extra=bad", &http.Cookie{Name: csrfCookieName, Value: tok}, errMalformedForm},
-		{"malformed body", "%zz", &http.Cookie{Name: csrfCookieName, Value: tok}, errMalformedForm},
-	}
-	for _, tc := range errorCases {
+		{"missing token", "name=alpha", &http.Cookie{Name: csrfCookieName, Value: tok}, auth.ErrBadCSRFToken},
+		{"missing cookie", "csrf=" + tok + "&name=alpha", nil, auth.ErrBadCSRFToken},
+		{"unknown field", "csrf=" + tok + "&name=alpha&extra=bad", &http.Cookie{Name: csrfCookieName, Value: tok}, auth.ErrMalformedForm},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var form struct {
 				Name string `form:"name"`
 			}
-			req := newPostReq(tc.body, tc.cookie)
-			if err := srv.parseForm(httptest.NewRecorder(), req, &form); !errors.Is(err, tc.wantErr) {
+			if err := srv.parseForm(httptest.NewRecorder(), newPostReq(tc.body, tc.cookie), &form); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err = %v, want %v", err, tc.wantErr)
 			}
 		})
@@ -130,7 +111,8 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func TestServeHTTP_FormBodyLimit(t *testing.T) {
 	const tok = "valid-csrf"
-	prefix := csrfFormField + "=" + tok + "&text="
+	const maxFormBodyBytes = auth.DefaultMaxFormBodyBytes
+	prefix := auth.CSRFFormField + "=" + tok + "&text="
 	want413 := http.StatusText(http.StatusRequestEntityTooLarge)
 
 	newServer := func(t *testing.T) (*Server, *fakeSessionService) {
@@ -172,8 +154,8 @@ func TestServeHTTP_FormBodyLimit(t *testing.T) {
 		}
 		err := (&Server{}).parseForm(httptest.NewRecorder(), newPost(t, "/sessions/alpha/messages", strings.NewReader(oversized), true), &form)
 		var maxBytesErr *http.MaxBytesError
-		if !errors.Is(err, errFormTooLarge) || !errors.As(err, &maxBytesErr) || maxBytesErr.Limit != maxFormBodyBytes {
-			t.Fatalf("parseForm err = %v, want errFormTooLarge wrapping MaxBytesError(%d)", err, maxFormBodyBytes)
+		if !errors.Is(err, auth.ErrFormTooLarge) || !errors.As(err, &maxBytesErr) || maxBytesErr.Limit != maxFormBodyBytes {
+			t.Fatalf("parseForm err = %v, want auth.ErrFormTooLarge wrapping MaxBytesError(%d)", err, maxFormBodyBytes)
 		}
 
 		srv, svc := newServer(t)
@@ -231,12 +213,23 @@ func TestServeHTTP_FormBodyLimit(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized body without valid CSRF returns 413 without reading past limit", func(t *testing.T) {
+	t.Run("oversized body without CSRF cookie returns 403 without reading body", func(t *testing.T) {
 		srv, svc := newServer(t)
 		var bytesRead atomic.Int64
 		body := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader("text=" + strings.Repeat("a", 2*maxFormBodyBytes))), n: &bytesRead}
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, newPost(t, "/sessions/alpha/messages", body, false))
+		if rec.Code != http.StatusForbidden || bytesRead.Load() != 0 || len(svc.startTurnCalls) != 0 {
+			t.Fatalf("status=%d bytesRead=%d calls=%d, want 403, 0, 0", rec.Code, bytesRead.Load(), len(svc.startTurnCalls))
+		}
+	})
+
+	t.Run("oversized body with CSRF cookie but missing form token returns 413 without reading past limit", func(t *testing.T) {
+		srv, svc := newServer(t)
+		var bytesRead atomic.Int64
+		body := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader("text=" + strings.Repeat("a", 2*maxFormBodyBytes))), n: &bytesRead}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, newPost(t, "/sessions/alpha/messages", body, true))
 		if rec.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(rec.Body.String()) != want413 {
 			t.Fatalf("got %d %q, want 413 %q", rec.Code, rec.Body.String(), want413)
 		}

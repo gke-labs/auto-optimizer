@@ -619,6 +619,78 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func TestParseForm(t *testing.T) {
+	const tok = "tok123"
+	newReq := func(body io.Reader) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/test?name=fromquery", body)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req
+	}
+
+	t.Run("parses tagged fields and trims whitespace", func(t *testing.T) {
+		body := url.Values{CSRFFormField: {tok}, "name": {"  alpha  "}, "toolset": {"expert"}}.Encode()
+		var form struct {
+			Name    string `form:"name"`
+			Toolset string `form:"toolset"`
+			Ignored string `form:"-"`
+		}
+		if err := ParseForm(httptest.NewRecorder(), newReq(strings.NewReader(body)), &form, tok, DefaultMaxFormBodyBytes); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		if form.Name != "alpha" || form.Toolset != "expert" {
+			t.Errorf("form = %+v, want alpha / expert", form)
+		}
+	})
+
+	t.Run("empty struct", func(t *testing.T) {
+		var form struct{}
+		if err := ParseForm(httptest.NewRecorder(), newReq(strings.NewReader(CSRFFormField+"="+tok)), &form, tok, DefaultMaxFormBodyBytes); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+	})
+
+	t.Run("empty expected token rejects without reading body", func(t *testing.T) {
+		var n atomic.Int64
+		var form struct {
+			Name string `form:"name"`
+		}
+		req := newReq(&countingReadCloser{io.NopCloser(strings.NewReader("csrf=" + tok + "&name=alpha")), &n})
+		if err := ParseForm(httptest.NewRecorder(), req, &form, "", DefaultMaxFormBodyBytes); !errors.Is(err, ErrBadCSRFToken) || n.Load() != 0 {
+			t.Fatalf("err=%v bytesRead=%d, want ErrBadCSRFToken and 0", err, n.Load())
+		}
+	})
+
+	t.Run("over-limit body returns ErrFormTooLarge wrapping MaxBytesError", func(t *testing.T) {
+		var form struct {
+			Name string `form:"name"`
+		}
+		err := ParseForm(httptest.NewRecorder(), newReq(strings.NewReader("csrf="+tok+"&name="+strings.Repeat("a", 64))), &form, tok, 32)
+		var maxBytesErr *http.MaxBytesError
+		if !errors.Is(err, ErrFormTooLarge) || !errors.As(err, &maxBytesErr) || maxBytesErr.Limit != 32 {
+			t.Fatalf("err = %v, want ErrFormTooLarge wrapping MaxBytesError(32)", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr error
+	}{
+		{"duplicate csrf", "csrf=" + tok + "&csrf=" + tok + "&name=alpha", ErrBadCSRFToken},
+		{"duplicate field", "csrf=" + tok + "&name=a&name=b", ErrMalformedForm},
+		{"unknown field", "csrf=" + tok + "&name=a&extra=bad", ErrMalformedForm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var form struct {
+				Name string `form:"name"`
+			}
+			if err := ParseForm(httptest.NewRecorder(), newReq(strings.NewReader(tc.body)), &form, tok, DefaultMaxFormBodyBytes); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 	key := []byte("session-signing-key-32-bytes-long!")
 	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
@@ -634,7 +706,7 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 		t.Fatalf("Encode: %v", err)
 	}
 	tok := CSRFToken(sessVal, key)
-	prefix := "csrf=" + tok + "&pad="
+	prefix := "csrf=" + tok
 	want413 := http.StatusText(http.StatusRequestEntityTooLarge)
 	const formCT = "application/x-www-form-urlencoded"
 
@@ -694,7 +766,7 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 	})
 
 	t.Run("exact limit succeeds", func(t *testing.T) {
-		rec := post(t.Context(), "/logout", formCT, strings.NewReader(prefix+strings.Repeat("a", maxLogoutBodyBytes-len(prefix))), sessVal)
+		rec := post(t.Context(), "/logout", formCT, strings.NewReader(prefix+strings.Repeat("&", maxLogoutBodyBytes-len(prefix))), sessVal)
 		if rec.Code != http.StatusSeeOther {
 			t.Fatalf("status=%d, want 303", rec.Code)
 		}
@@ -704,14 +776,14 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 	t.Run("one byte over limit returns 413 and logs diagnostics", func(t *testing.T) {
 		readLogs, ctx := captureLogs(t)
 		var n atomic.Int64
-		body := &countingReadCloser{io.NopCloser(strings.NewReader(prefix + strings.Repeat("a", maxLogoutBodyBytes-len(prefix)+1))), &n}
+		body := &countingReadCloser{io.NopCloser(strings.NewReader(prefix + strings.Repeat("&", maxLogoutBodyBytes-len(prefix)+1))), &n}
 		rec := post(ctx, "/logout", formCT, body, sessVal)
 		if rec.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(rec.Body.String()) != want413 || n.Load() > maxLogoutBodyBytes+1 {
 			t.Fatalf("status=%d body=%q bytesRead=%d, want 413 %q <=%d", rec.Code, rec.Body.String(), n.Load(), want413, maxLogoutBodyBytes+1)
 		}
 		assertCookieUntouched(t, rec.Result().Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "limit") {
-			t.Fatalf("logs missing oversized logout diagnostic:\n%s", logged)
+		if logged := readLogs(); !strings.Contains(logged, "rejected oversized form request") || !strings.Contains(logged, "limit") {
+			t.Fatalf("logs missing oversized form diagnostic:\n%s", logged)
 		}
 	})
 
@@ -726,7 +798,7 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 		}))
 		defer ts.Close()
 
-		stream := strings.NewReader(prefix + strings.Repeat("a", maxLogoutBodyBytes+64*1024))
+		stream := strings.NewReader(prefix + strings.Repeat("&", maxLogoutBodyBytes+64*1024))
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/logout", struct{ io.Reader }{stream})
 		if err != nil {
 			t.Fatalf("NewRequestWithContext: %v", err)
@@ -746,8 +818,8 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 			t.Fatalf("contentLen=%d status=%d body=%q serverRead=%d", contentLen.Load(), resp.StatusCode, string(respBody), serverRead.Load())
 		}
 		assertCookieUntouched(t, resp.Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "http: request body too large") {
-			t.Fatalf("logs missing oversized logout diagnostic:\n%s", logged)
+		if logged := readLogs(); !strings.Contains(logged, "rejected oversized form request") || !strings.Contains(logged, "http: request body too large") {
+			t.Fatalf("logs missing oversized form diagnostic:\n%s", logged)
 		}
 	})
 
@@ -758,8 +830,25 @@ func TestGitHubOAuth_LogoutHardening(t *testing.T) {
 			t.Fatalf("got %d %q, want 400 %q", rec.Code, rec.Body.String(), "invalid form data")
 		}
 		assertCookieUntouched(t, rec.Result().Cookies())
-		if logged := readLogs(); !strings.Contains(logged, "rejected malformed logout request") || !strings.Contains(logged, "%ZZ") {
-			t.Fatalf("logs missing malformed logout diagnostic:\n%s", logged)
+		if logged := readLogs(); !strings.Contains(logged, "rejected malformed form request") || !strings.Contains(logged, "%ZZ") {
+			t.Fatalf("logs missing malformed form diagnostic:\n%s", logged)
+		}
+	})
+
+	t.Run("unknown and duplicate form fields rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			wantStatus int
+		}{
+			{"unknown field", "csrf=" + tok + "&extra=bad", http.StatusBadRequest},
+			{"duplicate csrf", "csrf=" + tok + "&csrf=" + tok, http.StatusForbidden},
+		} {
+			rec := post(t.Context(), "/logout", formCT, strings.NewReader(tc.body), sessVal)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s: status=%d, want %d", tc.name, rec.Code, tc.wantStatus)
+			}
+			assertCookieUntouched(t, rec.Result().Cookies())
 		}
 	})
 

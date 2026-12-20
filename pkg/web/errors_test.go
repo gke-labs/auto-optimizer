@@ -31,6 +31,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/sessionapi"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
+	"github.com/gke-labs/auto-optimizer/pkg/web/auth"
 )
 
 func TestHandlers_HideInternalErrorsAndLogDiagnostics(t *testing.T) {
@@ -80,7 +81,7 @@ func TestHandlers_HideInternalErrorsAndLogDiagnostics(t *testing.T) {
 		{name: "post message orch err", svc: &fakeSessionService{details: runDetail}, orch: &fakeOrchestrator{postErr: internalErr}, method: http.MethodPost, path: "/sessions/runsess/messages", form: url.Values{"text": {"hi"}}, wantStatus: http.StatusInternalServerError},
 		{name: "post message missing orch", svc: &fakeSessionService{details: runDetail}, method: http.MethodPost, path: "/sessions/runsess/messages", form: url.Values{"text": {"hi"}}, wantStatus: http.StatusInternalServerError, wantHidden: "orchestrator not configured", wantLogged: "orchestrator not configured"},
 		{name: "start goal run err", svc: &fakeSessionService{}, starter: &failRunStarter{err: internalErr}, method: http.MethodPost, path: "/repos/github.com/gke-labs/auto-optimizer/goals/bench/run", form: url.Values{}, wantStatus: http.StatusInternalServerError},
-		{name: "malformed form unknown field", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", form: url.Values{"name": {"alpha"}, "unexpected_field": {"1"}}, wantStatus: http.StatusBadRequest, wantBody: errMalformedForm.Error(), wantHidden: "unexpected_field", wantLogged: "unexpected_field"},
+		{name: "malformed form unknown field", svc: &fakeSessionService{}, method: http.MethodPost, path: "/sessions", form: url.Values{"name": {"alpha"}, "unexpected_field": {"1"}}, wantStatus: http.StatusBadRequest, wantBody: auth.ErrMalformedForm.Error(), wantHidden: "unexpected_field", wantLogged: "unexpected_field"},
 	}
 
 	for _, tc := range tests {
@@ -102,7 +103,7 @@ func TestHandlers_HideInternalErrorsAndLogDiagnostics(t *testing.T) {
 
 			var req *http.Request
 			if tc.method == http.MethodPost {
-				form := url.Values{csrfFormField: {"valid-csrf"}}
+				form := url.Values{auth.CSRFFormField: {"valid-csrf"}}
 				for k, v := range tc.form {
 					form[k] = v
 				}

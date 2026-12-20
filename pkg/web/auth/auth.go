@@ -496,39 +496,22 @@ func (h *gitHubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
+func (h *gitHubHandler) logoutCSRFToken(r *http.Request) string {
 	cookie, err := r.Cookie(CookieName)
 	if err != nil || cookie.Value == "" {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
+		return ""
 	}
 	if _, err := Decode(h.key, cookie.Value, h.now()); err != nil && !errors.Is(err, ErrExpiredSession) {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
+		return ""
 	}
-	if r.PostForm == nil && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxLogoutBodyBytes)
-	}
-	if err := r.ParseForm(); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			scoped.Log(r.Context()).V(2).Info("rejected oversized logout request", "limit", maxBytesErr.Limit, "error", err)
-			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-			return
-		}
-		scoped.Log(r.Context()).V(2).Info("rejected malformed logout request", "error", err)
-		http.Error(w, "invalid form data", http.StatusBadRequest)
-		return
-	}
-	formToken := r.PostForm.Get("csrf")
-	if formToken == "" {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
-		return
-	}
-	expected := CSRFToken(cookie.Value, h.key)
-	if expected == "" || !hmac.Equal([]byte(formToken), []byte(expected)) {
-		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
+	return CSRFToken(cookie.Value, h.key)
+}
+
+func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var form struct{}
+	if err := ParseForm(w, r, &form, h.logoutCSRFToken(r), maxLogoutBodyBytes); err != nil {
+		WriteFormError(r.Context(), w, err)
 		return
 	}
 	ClearSessionCookie(w)
