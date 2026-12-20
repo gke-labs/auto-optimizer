@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -882,6 +883,180 @@ func TestGitHubOptionsValidation(t *testing.T) {
 			if err := o.Validate(); err == nil {
 				t.Errorf("expected error for public URL %q", u)
 			}
+		}
+	})
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func TestGitHubOAuthLogoutBodyLimit(t *testing.T) {
+	key := []byte("session-signing-key-32-bytes-long!")
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	sessVal, err := (Session{Login: "octocat", Expires: now.Add(time.Hour)}).Encode(key)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: CookieName, Value: sessVal}
+	tok := CSRFToken(sessVal, key)
+	prefix := "csrf=" + tok + "&pad="
+	want413 := http.StatusText(http.StatusRequestEntityTooLarge)
+	const formCT = "application/x-www-form-urlencoded"
+
+	handler, err := NewGitHubHandler(GitHubOptions{
+		ClientID: "client-123", ClientSecret: "secret-abc", PublicURL: "https://ao.example.com",
+		AllowedUsers: []string{"octocat"}, BaseURL: "https://github.com", APIURL: "https://api.github.com",
+	}, key, func() time.Time { return now }, http.NotFoundHandler())
+	if err != nil {
+		t.Fatalf("NewGitHubHandler: %v", err)
+	}
+
+	captureLogs := func(t *testing.T) (func() string, context.Context) {
+		var mu sync.Mutex
+		var buf strings.Builder
+		logger := funcr.New(func(p, a string) { mu.Lock(); buf.WriteString(p + " " + a + "\n"); mu.Unlock() }, funcr.Options{Verbosity: 4})
+		return func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }, scoped.WithLog(t.Context(), logger)
+	}
+	newPost := func(t *testing.T, ctx context.Context, target, ct string, body io.Reader, c *http.Cookie) *http.Request {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, body)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		req.Header.Set("Content-Type", ct)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		return req
+	}
+	noCookieChange := func(t *testing.T, cookies []*http.Cookie) {
+		t.Helper()
+		for _, c := range cookies {
+			if c.Name == CookieName {
+				t.Fatalf("unexpected session cookie modification: %+v", c)
+			}
+		}
+	}
+
+	t.Run("exact limit succeeds", func(t *testing.T) {
+		body := prefix + strings.Repeat("a", maxLogoutBodyBytes-len(prefix))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newPost(t, t.Context(), "/logout", formCT, strings.NewReader(body), sessCookie))
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("got %d loc=%q cc=%q, want 303 /login no-store", rec.Code, rec.Header().Get("Location"), rec.Header().Get("Cache-Control"))
+		}
+		var cleared bool
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == CookieName && c.Value == "" && c.MaxAge < 0 {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatalf("expected cleared session cookie, got %+v", rec.Result().Cookies())
+		}
+	})
+
+	t.Run("one byte over limit returns 413 on /logout and /logout/", func(t *testing.T) {
+		oversized := prefix + strings.Repeat("a", maxLogoutBodyBytes-len(prefix)+1)
+		for _, path := range []string{"/logout", "/logout/"} {
+			readLogs, ctx := captureLogs(t)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newPost(t, ctx, path, formCT, strings.NewReader(oversized), sessCookie))
+			if rec.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(rec.Body.String()) != want413 || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("POST %s got %d %q cc=%q, want 413 %q no-store", path, rec.Code, rec.Body.String(), rec.Header().Get("Cache-Control"), want413)
+			}
+			noCookieChange(t, rec.Result().Cookies())
+			logged := readLogs()
+			if !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "http: request body too large") {
+				t.Errorf("POST %s logs missing oversized diagnostic:\n%s", path, logged)
+			}
+			if strings.Contains(logged, sessVal) || strings.Contains(logged, tok) {
+				t.Errorf("POST %s logs leaked session or CSRF token:\n%s", path, logged)
+			}
+		}
+	})
+
+	t.Run("chunked streaming body stops reading at limit", func(t *testing.T) {
+		readLogs, logCtx := captureLogs(t)
+		var serverRead, contentLen atomic.Int64
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			contentLen.Store(r.ContentLength)
+			r.Body = &countingReadCloser{ReadCloser: r.Body, n: &serverRead}
+			handler.ServeHTTP(w, r.WithContext(scoped.WithLog(r.Context(), scoped.Log(logCtx))))
+		}))
+		defer ts.Close()
+
+		stream := strings.NewReader(prefix + strings.Repeat("a", maxLogoutBodyBytes+4096))
+		forged := &http.Cookie{Name: CookieName, Value: "forged-unauthenticated-cookie"}
+		resp, err := ts.Client().Do(newPost(t, t.Context(), ts.URL+"/logout", formCT, struct{ io.Reader }{stream}, forged))
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if contentLen.Load() != -1 || resp.StatusCode != http.StatusRequestEntityTooLarge || strings.TrimSpace(string(respBody)) != want413 {
+			t.Fatalf("contentLen=%d status=%d body=%q, want -1, 413, %q", contentLen.Load(), resp.StatusCode, string(respBody), want413)
+		}
+		if n := serverRead.Load(); n > maxLogoutBodyBytes+1 {
+			t.Fatalf("serverRead = %d, want <= %d", n, maxLogoutBodyBytes+1)
+		}
+		noCookieChange(t, resp.Cookies())
+		if logged := readLogs(); !strings.Contains(logged, "rejected oversized logout request") || !strings.Contains(logged, "limit") {
+			t.Errorf("logs missing oversized diagnostic:\n%s", logged)
+		}
+	})
+
+	t.Run("multipart body is not read or parsed", func(t *testing.T) {
+		var bytesRead atomic.Int64
+		mp := "--b\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n" + tok +
+			"\r\n--b\r\nContent-Disposition: form-data; name=\"blob\"\r\n\r\n" + strings.Repeat("x", 2*maxLogoutBodyBytes) + "\r\n--b--\r\n"
+		body := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader(mp)), n: &bytesRead}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newPost(t, t.Context(), "/logout", "multipart/form-data; boundary=b", body, sessCookie))
+		if rec.Code != http.StatusForbidden || bytesRead.Load() != 0 {
+			t.Fatalf("status=%d bytesRead=%d, want 403 and 0", rec.Code, bytesRead.Load())
+		}
+		noCookieChange(t, rec.Result().Cookies())
+	})
+
+	t.Run("malformed form returns 400 and query csrf is ignored", func(t *testing.T) {
+		readLogs, ctx := captureLogs(t)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newPost(t, ctx, "/logout", formCT, strings.NewReader("%zz"), sessCookie))
+		if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != "invalid form data" {
+			t.Fatalf("malformed form got %d %q, want 400 invalid form data", rec.Code, rec.Body.String())
+		}
+		noCookieChange(t, rec.Result().Cookies())
+		if logged := readLogs(); !strings.Contains(logged, "rejected malformed logout request") {
+			t.Errorf("logs missing malformed diagnostic:\n%s", logged)
+		}
+
+		qRec := httptest.NewRecorder()
+		handler.ServeHTTP(qRec, newPost(t, t.Context(), "/logout?csrf="+tok, formCT, strings.NewReader(""), sessCookie))
+		if qRec.Code != http.StatusForbidden {
+			t.Fatalf("query csrf status = %d, want 403", qRec.Code)
+		}
+		noCookieChange(t, qRec.Result().Cookies())
+	})
+
+	t.Run("missing session cookie rejects before reading body", func(t *testing.T) {
+		var bytesRead atomic.Int64
+		body := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader(prefix + strings.Repeat("a", 2*maxLogoutBodyBytes))), n: &bytesRead}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newPost(t, t.Context(), "/logout", formCT, body, nil))
+		if rec.Code != http.StatusForbidden || bytesRead.Load() != 0 {
+			t.Fatalf("status=%d bytesRead=%d, want 403 and 0", rec.Code, bytesRead.Load())
 		}
 	})
 }

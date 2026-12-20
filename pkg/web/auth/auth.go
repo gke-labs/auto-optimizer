@@ -292,7 +292,10 @@ func ClearSessionCookie(w http.ResponseWriter) {
 // issued by [NewGitHubHandler].
 const SessionDuration = 24 * time.Hour
 
-const maxOAuthResponseBytes = 1 << 20
+const (
+	maxOAuthResponseBytes = 1 << 20
+	maxLogoutBodyBytes    = 4 << 10
+)
 
 var errOAuthResponseTooLarge = errors.New("OAuth response body exceeded size limit")
 
@@ -500,7 +503,21 @@ func (h *gitHubHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
 		return
 	}
-	formToken := r.PostFormValue("csrf")
+	if r.PostForm == nil && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxLogoutBodyBytes)
+	}
+	if err := r.ParseForm(); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			scoped.Log(r.Context()).V(2).Info("rejected oversized logout request", "limit", maxBytesErr.Limit, "error", err)
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		scoped.Log(r.Context()).V(2).Info("rejected malformed logout request", "error", err)
+		http.Error(w, "invalid form data", http.StatusBadRequest)
+		return
+	}
+	formToken := r.PostForm.Get("csrf")
 	if formToken == "" {
 		http.Error(w, "Forbidden: CSRF token missing or invalid", http.StatusForbidden)
 		return
