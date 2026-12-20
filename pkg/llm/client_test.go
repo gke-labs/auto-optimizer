@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -575,6 +576,124 @@ func TestCreateChatCompletion_TokenUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateChatCompletion_BlocksRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"redirected","choices":[]}`))
+	}))
+	defer target.Close()
+
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("default client blocks %d redirect", code), func(t *testing.T) {
+			targetHits.Store(0)
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/steal", code)
+			}))
+			defer source.Close()
+
+			c, err := NewClient(source.URL, "secret-api-key")
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{
+				Model:    "m",
+				Messages: []Message{{Role: "user", Content: strPtr("sensitive prompt")}},
+			})
+			if err == nil {
+				t.Fatal("CreateChatCompletion followed redirect, want error")
+			}
+			if IsRetryable(err) {
+				t.Errorf("redirect error should not be retryable: %v", err)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("status %d", code)) {
+				t.Errorf("err = %q, want status %d", err.Error(), code)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Errorf("redirect target received %d requests, want 0", hits)
+			}
+		})
+	}
+
+	t.Run("token source client blocks redirect", func(t *testing.T) {
+		targetHits.Store(0)
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer source.Close()
+
+		ts := &fakeTokenSource{tokens: []string{"secret-oauth-token"}}
+		c, err := NewClient(source.URL, "", WithTokenSource(ts))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if err == nil {
+			t.Fatal("CreateChatCompletion followed redirect, want error")
+		}
+		if IsRetryable(err) {
+			t.Errorf("redirect error should not be retryable: %v", err)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Errorf("redirect target received %d requests, want 0", hits)
+		}
+	})
+
+	t.Run("WithHTTPClient blocks HTTPS-to-HTTP downgrade without mutating caller client", func(t *testing.T) {
+		targetHits.Store(0)
+		httpsSource := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer httpsSource.Close()
+
+		callerClient := httpsSource.Client()
+		c, err := NewClient(httpsSource.URL, "secret-api-key", WithHTTPClient(callerClient))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if err == nil {
+			t.Fatal("CreateChatCompletion followed HTTPS-to-HTTP downgrade, want error")
+		}
+		if IsRetryable(err) {
+			t.Errorf("redirect error should not be retryable: %v", err)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Errorf("redirect target received %d requests, want 0", hits)
+		}
+		if callerClient.CheckRedirect != nil {
+			t.Error("WithHTTPClient mutated caller http.Client.CheckRedirect")
+		}
+	})
+
+	t.Run("WithHTTPClient preserves explicit CheckRedirect", func(t *testing.T) {
+		targetHits.Store(0)
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer source.Close()
+
+		customErr := errors.New("custom redirect policy")
+		customClient := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return customErr
+			},
+		}
+		c, err := NewClient(source.URL, "secret-api-key", WithHTTPClient(customClient))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{Model: "m"})
+		if !errors.Is(err, customErr) {
+			t.Fatalf("err = %v, want errors.Is(_, %v)", err, customErr)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Errorf("redirect target received %d requests, want 0", hits)
+		}
+	})
 }
 
 func strPtr(s string) *string {

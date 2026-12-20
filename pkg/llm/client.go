@@ -126,6 +126,8 @@ func WithTokenSource(ts oauth2.TokenSource) ClientOption {
 }
 
 // WithHTTPClient configures a custom http.Client for the Client.
+// When httpClient.CheckRedirect is nil, requests refuse HTTP redirects
+// without mutating httpClient.
 // It panics when httpClient is nil.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	if httpClient == nil {
@@ -134,6 +136,25 @@ func WithHTTPClient(httpClient *http.Client) ClientOption {
 	return func(c *Client) {
 		c.httpClient = httpClient
 	}
+}
+
+func disallowRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func (c *Client) apiClient() *http.Client {
+	if c.httpClient == nil {
+		return &http.Client{
+			Timeout:       DefaultHTTPTimeout,
+			CheckRedirect: disallowRedirect,
+		}
+	}
+	if c.httpClient.CheckRedirect != nil {
+		return c.httpClient
+	}
+	cp := *c.httpClient
+	cp.CheckRedirect = disallowRedirect
+	return &cp
 }
 
 // VertexBaseURL returns the OpenAI-compatible base URL for Vertex AI.
@@ -244,7 +265,8 @@ func NewClient(baseURL, apiKey string, opts ...ClientOption) (*Client, error) {
 		baseURL: baseURL,
 		apiKey:  apiKey,
 		httpClient: &http.Client{
-			Timeout: DefaultHTTPTimeout,
+			Timeout:       DefaultHTTPTimeout,
+			CheckRedirect: disallowRedirect,
 		},
 	}
 	for _, opt := range opts {
@@ -293,7 +315,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, req ChatCompletionReq
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+bearerToken)
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.apiClient().Do(httpReq)
 	if err != nil {
 		wrapped := fmt.Errorf("llm: http request failed: %w", err)
 		if ctx.Err() == nil {
