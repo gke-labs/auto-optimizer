@@ -4425,3 +4425,131 @@ func TestReconcile_ContextSizeTools(t *testing.T) {
 		}
 	})
 }
+
+type recordingSandbox struct {
+	stdout   string
+	commands [][]string
+}
+
+func (s *recordingSandbox) ExecCommand(_ context.Context, opts tools.ExecCommandOptions) (*tools.ExecCommandResult, error) {
+	s.commands = append(s.commands, slices.Clone(opts.Command))
+	return &tools.ExecCommandResult{Stdout: s.stdout}, nil
+}
+
+func TestResolveUpdateBaseCommit(t *testing.T) {
+	const (
+		repoURL   = "https://github.com/gke-labs/test-repo"
+		runBase   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		remoteSHA = "1234567890abcdef1234567890abcdef12345678"
+	)
+
+	t.Run("ignores refs/replace when computing merge-base", func(t *testing.T) {
+		dir := t.TempDir()
+		runGit(t, dir, "init", "-q", "--initial-branch=main")
+		if err := os.MkdirAll(filepath.Join(dir, ".goals"), 0o700); err != nil {
+			t.Fatalf("MkdirAll .goals: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".goals", "goal.md"), []byte("original goal\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile goal.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile main.go: %v", err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "base")
+		baseSHA := runGit(t, dir, "rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(dir, ".goals", "goal.md"), []byte("tampered goal\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile tampered goal.md: %v", err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "tamper goals")
+		tamperedSHA := runGit(t, dir, "rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// follow-up\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile follow-up main.go: %v", err)
+		}
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "harmless follow-up")
+
+		// Plant a replace ref for baseSHA whose parent is tamperedSHA. Without
+		// --no-replace-objects, git merge-base returns tamperedSHA and hides the
+		// .goals/ edit from ExportCommits.
+		baseTree := runGit(t, dir, "rev-parse", baseSHA+"^{tree}")
+		replacement := runGit(t, dir, "commit-tree", baseTree, "-p", tamperedSHA, "-m", "replacement")
+		runGit(t, dir, "update-ref", "refs/replace/"+baseSHA, replacement)
+
+		fakeForge := forge.NewFake()
+		fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": baseSHA})
+		sb := &localRepoSandbox{repoDir: dir}
+
+		got := resolveUpdateBaseCommit(t.Context(), sb, fakeForge, repoURL, "main", runBase)
+		if got != baseSHA {
+			t.Fatalf("resolveUpdateBaseCommit() = %q, want true base %q (tampered=%q)", got, baseSHA, tamperedSHA)
+		}
+
+		_, err := session.ExportCommits(t.Context(), sb, session.ExportOptions{
+			RepoDir: "/workspace/repo",
+			Base:    got,
+			DestDir: t.TempDir(),
+		})
+		if !errors.Is(err, session.ErrGoalsChanged) {
+			t.Fatalf("ExportCommits() error = %v, want %v", err, session.ErrGoalsChanged)
+		}
+	})
+
+	t.Run("rejects invalid remote ref SHA without invoking git", func(t *testing.T) {
+		for _, invalid := range []string{
+			"--all",
+			"--octopus",
+			"../foo",
+			"not-a-sha",
+			"123456",
+			"ABCDEF1234567",
+			"deadbeef\n--all",
+		} {
+			t.Run(invalid, func(t *testing.T) {
+				fakeForge := forge.NewFake()
+				fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": invalid})
+				sb := &recordingSandbox{stdout: remoteSHA + "\n"}
+
+				got := resolveUpdateBaseCommit(t.Context(), sb, fakeForge, repoURL, "main", runBase)
+				if got != runBase {
+					t.Errorf("resolveUpdateBaseCommit() = %q, want fallback %q", got, runBase)
+				}
+				if len(sb.commands) != 0 {
+					t.Errorf("expected no git invocations for invalid remote ref %q, got %v", invalid, sb.commands)
+				}
+			})
+		}
+	})
+
+	t.Run("falls back to runBase when sandbox returns invalid merge-base output", func(t *testing.T) {
+		wantCmd := []string{"git", "-C", "/workspace/repo", "--no-replace-objects", "merge-base", remoteSHA, "HEAD"}
+		for _, tc := range []struct {
+			name   string
+			stdout string
+		}{
+			{name: "empty", stdout: ""},
+			{name: "whitespace", stdout: "   \n"},
+			{name: "flag", stdout: "--all\n"},
+			{name: "path", stdout: "../escape\n"},
+			{name: "non-hex", stdout: "not-a-commit-sha\n"},
+			{name: "multi-line", stdout: remoteSHA + "\n" + remoteSHA + "\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fakeForge := forge.NewFake()
+				fakeForge.SetRefs(repoURL, map[string]string{"refs/heads/main": remoteSHA})
+				sb := &recordingSandbox{stdout: tc.stdout}
+
+				got := resolveUpdateBaseCommit(t.Context(), sb, fakeForge, repoURL, "main", runBase)
+				if got != runBase {
+					t.Errorf("resolveUpdateBaseCommit() = %q, want fallback %q", got, runBase)
+				}
+				if len(sb.commands) != 1 || !slices.Equal(sb.commands[0], wantCmd) {
+					t.Errorf("git commands = %v, want [%v]", sb.commands, wantCmd)
+				}
+			})
+		}
+	})
+}
