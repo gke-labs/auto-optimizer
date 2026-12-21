@@ -228,9 +228,11 @@ The control plane then opens a pull request against the default branch of the fo
 The pull request originates from the configured GitHub App or the account that owns `GITHUB_TOKEN`.
 The pull request description includes harness-generated run metadata and the agent-written description.
 Set `AO_PR_PUBLIC_URL` in `ao-config` to include a link to the run page in the metadata.
-The scheduler does not start another run for that goal while the pull request remains open.
-Review and merge or close the pull request before the scheduler runs that goal again.
-Once a run finishes, you can use the **Run again** button on the run page to start a new run of the goal.
+For finite goals, the scheduler does not start another run while a pull request for that goal remains open.
+Review and merge or close the pull request before running a finite goal again.
+For `eternal: true` goals, the scheduler starts a replacement run after the previous run finishes even while a pull request remains open.
+The scheduler still allows at most one active run per goal.
+Once a run finishes, you can use the **Run again** button on the run page to start a new run when no open pull request blocks the goal.
 
 ## Limits to Know About Today
 
