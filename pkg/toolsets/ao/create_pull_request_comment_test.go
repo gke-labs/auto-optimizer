@@ -54,17 +54,18 @@ func TestCreatePullRequestCommentTool(t *testing.T) {
 		}
 	})
 
-	t.Run("posts inline reply then top-level comment without leaking fields", func(t *testing.T) {
+	t.Run("posts inline reply and top-level comment", func(t *testing.T) {
 		var calls []int64
 		var nextID int64 = 100
-		tool := NewCreatePullRequestCommentTool(func(_ context.Context, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
+		createFn := func(_ context.Context, number int, body string, replyTo int64) (*forge.PullRequestComment, error) {
 			calls = append(calls, replyTo)
 			nextID++
 			return &forge.PullRequestComment{ID: nextID, Body: body}, nil
-		})
+		}
 
 		runCall := func(payload string) (int64, string) {
 			t.Helper()
+			tool := NewCreatePullRequestCommentTool(createFn)
 			if err := json.Unmarshal([]byte(payload), tool); err != nil {
 				t.Fatalf("Unmarshal(%s): %v", payload, err)
 			}
@@ -89,9 +90,6 @@ func TestCreatePullRequestCommentTool(t *testing.T) {
 		}
 		if len(calls) != 2 || calls[0] != 501 || calls[1] != 0 {
 			t.Fatalf("replyTo calls = %v, want [501 0]", calls)
-		}
-		if _, err := tool.Run(ctx, nil); err == nil {
-			t.Fatal("expected error after fields were reset")
 		}
 	})
 }

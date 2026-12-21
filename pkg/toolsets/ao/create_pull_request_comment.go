@@ -84,14 +84,13 @@ func (t *CreatePullRequestCommentTool) Schema() llm.Tool {
 	}
 }
 
-// Run clears the input fields for reuse, validates Number, Body, and ReplyTo,
-// and calls the configured [CreatePullRequestCommentFunc]. It returns the
-// created comment ID and a confirmation message as JSON. Run returns an error
-// when the session belongs to no run, Number is not positive, Body is blank,
-// ReplyTo is negative, or the callback returns no comment.
+// Run validates Number, Body, and ReplyTo, and calls the configured
+// [CreatePullRequestCommentFunc]. It returns the created comment ID and a
+// confirmation message as JSON. Run returns an error when the session belongs
+// to no run, Number is not positive, Body is blank, ReplyTo is negative, or the
+// callback returns no comment.
 func (t *CreatePullRequestCommentTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	number, body, replyTo := t.Number, t.Body, t.ReplyTo
-	t.Number, t.Body, t.ReplyTo = 0, "", 0
 
 	if t.create == nil {
 		return llm.Message{}, errors.New("cannot call create_pull_request_comment: session belongs to no run")

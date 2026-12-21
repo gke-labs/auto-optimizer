@@ -97,13 +97,14 @@ func TestWaitTool_Run(t *testing.T) {
 		}
 	})
 
-	t.Run("parses all fields and resets across reused calls", func(t *testing.T) {
+	t.Run("parses all fields and applies defaults", func(t *testing.T) {
 		var got []WaitRequest
-		tool := NewWaitTool(func(_ context.Context, req WaitRequest) (string, error) {
+		waiter := func(_ context.Context, req WaitRequest) (string, error) {
 			got = append(got, req)
 			return "A message arrived.", nil
-		})
+		}
 
+		tool := NewWaitTool(waiter)
 		payload := `{"timeout":"250ms","until":"2026-12-03T09:00:00Z","cron":"0 */6 * * *","pull_requests":[42,7,42]}`
 		if err := json.Unmarshal([]byte(payload), tool); err != nil {
 			t.Fatalf("json.Unmarshal: %v", err)
@@ -116,7 +117,8 @@ func TestWaitTool_Run(t *testing.T) {
 			t.Errorf("unexpected first message: %+v", msg)
 		}
 
-		// Second call with only pull_requests must not reuse prior fields or set default timeout.
+		// PR-only wait does not set default timeout.
+		tool = NewWaitTool(waiter)
 		if err := json.Unmarshal([]byte(`{"pull_requests":[12]}`), tool); err != nil {
 			t.Fatalf("json.Unmarshal: %v", err)
 		}
@@ -124,7 +126,8 @@ func TestWaitTool_Run(t *testing.T) {
 			t.Fatalf("second Run: %v", err)
 		}
 
-		// Third call with empty JSON should fall back to DefaultWaitTimeout.
+		// Empty JSON falls back to DefaultWaitTimeout.
+		tool = NewWaitTool(waiter)
 		if err := json.Unmarshal([]byte(`{}`), tool); err != nil {
 			t.Fatalf("json.Unmarshal: %v", err)
 		}

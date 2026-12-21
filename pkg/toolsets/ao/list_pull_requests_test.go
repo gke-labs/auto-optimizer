@@ -58,7 +58,7 @@ func TestListPullRequestsTool(t *testing.T) {
 		}
 	})
 
-	t.Run("filters state, head_prefix, limits, omits bodies, and resets fields", func(t *testing.T) {
+	t.Run("filters state, head_prefix, limits, and omits bodies", func(t *testing.T) {
 		const repoURL = "https://github.com/gke-labs/test-repo"
 		ts := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 		fake := forge.NewFake()
@@ -68,12 +68,13 @@ func TestListPullRequestsTool(t *testing.T) {
 			{Number: 3, Title: "Open AO", Body: "secret-body-3", State: "open", Merged: false, Head: "auto-optimizer/g2/r1", URL: repoURL + "/pull/3", UpdatedAt: ts},
 			{Number: 4, Title: "Manual", Body: "secret-body-4", State: "open", Merged: false, Head: "feature/x", URL: repoURL + "/pull/4", UpdatedAt: ts},
 		})
-		tool := NewListPullRequestsTool(func(ctx context.Context, headPrefix string) ([]forge.PullRequest, error) {
+		lister := func(ctx context.Context, headPrefix string) ([]forge.PullRequest, error) {
 			return fake.ListPullRequests(ctx, repoURL, headPrefix)
-		})
+		}
 
 		call := func(payload string) []PullRequestSummary {
 			t.Helper()
+			tool := NewListPullRequestsTool(lister)
 			if err := json.Unmarshal([]byte(payload), tool); err != nil {
 				t.Fatalf("Unmarshal(%s): %v", payload, err)
 			}
@@ -100,10 +101,6 @@ func TestListPullRequestsTool(t *testing.T) {
 		}
 		if got := call(`{"state":"closed","limit":1}`); len(got) != 1 || got[0].Number != 2 || got[0].Merged {
 			t.Fatalf("closed+limit=1 = %+v, want [#2 unmerged]", got)
-		}
-		// Reused tool with empty JSON must not carry over state/head_prefix/limit.
-		if got := call(`{}`); len(got) != 4 {
-			t.Fatalf("reset call returned %d items, want 4", len(got))
 		}
 	})
 

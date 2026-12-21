@@ -298,8 +298,13 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 	baseRegistry := tools.NewRegistry()
 	baseHarness := NewHarness(scripted, nil, baseRegistry, RunOptions{})
 
+	var gotSummary string
 	finishTool := &fakeFinishTool{}
-	runHarness := baseHarness.WithExtraTools(finishTool)
+	runHarness := baseHarness.WithExtraTools(finishTool).WithExtraToolHook(func(_ context.Context, tool tools.Tool, err error) {
+		if f, ok := tool.(*fakeFinishTool); ok && errors.Is(err, ErrSessionFinished) {
+			gotSummary = f.Summary
+		}
+	})
 
 	// Verify original harness was not mutated
 	if len(baseHarness.extraTools) != 0 {
@@ -331,9 +336,12 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 		t.Fatalf("RunTurn err = %v, want ErrSessionFinished", err)
 	}
 
-	// Verify finishTool captured arguments
-	if finishTool.Summary != "session completed" {
-		t.Errorf("finishTool.Summary = %q, want 'session completed'", finishTool.Summary)
+	// Verify extraToolHook captured arguments without mutating the registered template.
+	if gotSummary != "session completed" {
+		t.Errorf("gotSummary = %q, want 'session completed'", gotSummary)
+	}
+	if finishTool.Summary != "" {
+		t.Errorf("finishTool template was mutated: Summary = %q, want empty", finishTool.Summary)
 	}
 
 	// Verify transcript in session history contains the tool result
@@ -426,5 +434,105 @@ func TestHarness_WithExtraTools_OrdinaryError_ContinuesSession(t *testing.T) {
 	// Verify assistant received next turn and stopped with finalReply
 	if len(events.assistantMessages) == 0 || events.assistantMessages[len(events.assistantMessages)-1] != finalReply {
 		t.Errorf("expected final assistant message %q, got %v", finalReply, events.assistantMessages)
+	}
+}
+
+type recordedOptionalArgs struct {
+	prefix string
+	number int
+	title  *string
+	body   *string
+}
+
+type fakeOptionalArgsTool struct {
+	prefix string
+	record func(recordedOptionalArgs)
+
+	Number int     `json:"number"`
+	Title  *string `json:"title,omitempty"`
+	Body   *string `json:"body,omitempty"`
+}
+
+func (f *fakeOptionalArgsTool) Schema() llm.Tool {
+	return llm.Tool{
+		Type:     "function",
+		Function: llm.ToolFunction{Name: "update_item"},
+	}
+}
+
+func (f *fakeOptionalArgsTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
+	f.record(recordedOptionalArgs{
+		prefix: f.prefix,
+		number: f.Number,
+		title:  f.Title,
+		body:   f.Body,
+	})
+	// Mutating exported fields inside Run must not affect future invocations.
+	f.Number = 999
+	content := "ok"
+	return llm.Message{Content: &content}, nil
+}
+
+func TestHarness_WithExtraTools_FreshInvocationPerCall(t *testing.T) {
+	ctx := t.Context()
+	done := "done"
+	scripted := &scriptedLLM{
+		responses: []*llm.ChatCompletionResponse{
+			{
+				ID: "resp-1",
+				Choices: []llm.Choice{{
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{
+							{ID: "call-1", Type: "function", Function: llm.FunctionCall{Name: "update_item", Arguments: `{"number":42,"title":"New title","body":"New body"}`}},
+							{ID: "call-2", Type: "function", Function: llm.FunctionCall{Name: "update_item", Arguments: `{"title":"Leaked","number":"bad"}`}},
+							{ID: "call-3", Type: "function", Function: llm.FunctionCall{Name: "update_item", Arguments: `{"number":42}`}},
+						},
+					},
+					FinishReason: "tool_calls",
+				}},
+			},
+			{
+				ID: "resp-2",
+				Choices: []llm.Choice{{
+					Message:      llm.Message{Role: "assistant", Content: &done},
+					FinishReason: "stop",
+				}},
+			},
+		},
+	}
+
+	staleTitle := "template-stale"
+	var calls []recordedOptionalArgs
+	template := &fakeOptionalArgsTool{
+		prefix: "cfg",
+		record: func(got recordedOptionalArgs) { calls = append(calls, got) },
+		Number: 7,
+		Title:  &staleTitle,
+	}
+
+	var hookCalls int
+	h := NewHarness(scripted, nil, tools.NewRegistry(), RunOptions{}).WithExtraTools(template).WithExtraToolHook(func(_ context.Context, _ tools.Tool, _ error) {
+		hookCalls++
+	})
+	sess, err := h.NewSession(ctx, NewFileStore(t.TempDir()), "freshtool", Metadata{})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if err := h.RunTurn(ctx, sess, "run updates", &recordingEvents{}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	if len(calls) != 2 || hookCalls != 2 {
+		t.Fatalf("calls = %d, hookCalls = %d, want 2 each (call-1 and call-3)", len(calls), hookCalls)
+	}
+	if calls[0].prefix != "cfg" || calls[0].number != 42 || calls[0].title == nil || *calls[0].title != "New title" || calls[0].body == nil || *calls[0].body != "New body" {
+		t.Errorf("call 1 = %+v, want prefix=cfg number=42 title='New title' body='New body'", calls[0])
+	}
+	if calls[1].prefix != "cfg" || calls[1].number != 42 || calls[1].title != nil || calls[1].body != nil {
+		t.Errorf("call 3 = %+v, want prefix=cfg number=42 with nil title and body", calls[1])
+	}
+	if template.Number != 7 || template.Title != &staleTitle || template.Body != nil {
+		t.Errorf("template was mutated: %+v", template)
 	}
 }

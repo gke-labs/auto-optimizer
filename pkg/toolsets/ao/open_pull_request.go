@@ -149,15 +149,11 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 // working tree has no uncommitted changes. It defaults empty Repository and
 // Branch fields to the expected values and rejects mismatched values or a
 // blank title. When [OpenPullRequestTool.WithOpener] sets a callback, Run
-// clears the input fields for reuse, invokes the callback inline, and keeps the
-// session running. Otherwise Run returns [session.ErrPullRequestRequested] so
-// the control plane ends the session, pushes commits, and opens the pull
-// request.
+// invokes the callback inline and keeps the session running. Otherwise Run
+// returns [session.ErrPullRequestRequested] so the control plane ends the
+// session, pushes commits, and opens the pull request.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	repo, branch, title, body := t.Repository, t.Branch, t.Title, t.Body
-	if t.opener != nil {
-		t.Repository, t.Branch, t.Title, t.Body = "", "", "", ""
-	}
 	if repo == "" {
 		repo = t.expected.Repository
 		if t.opener == nil {

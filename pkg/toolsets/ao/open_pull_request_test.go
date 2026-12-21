@@ -509,9 +509,6 @@ func TestOpenPullRequestTool_InlineOpener(t *testing.T) {
 			t.Errorf("content = %q, want substring %q", *msg.Content, want)
 		}
 	}
-	if tool.Repository != "" || tool.Branch != "" || tool.Title != "" || tool.Body != "" {
-		t.Errorf("fields not reset between inline calls: %+v", tool)
-	}
 
 	// Reused PR reports reused message and wait suggestion.
 	nextRes = &OpenPullRequestResult{Number: 42, URL: "https://github.com/example/repo/pull/42", Branch: expected.Branch, Reused: true}

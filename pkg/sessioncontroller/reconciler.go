@@ -422,7 +422,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 			scoped.Log(ctx).V(1).Info("session interrupted by cancellation; will resume", "session", obj.Name, "error", err)
 			return nil, runCanceled, 0
 		}
-		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, nil, deadlineExceeded) }, runTerminal, 0
+		return func(st *herorunv1alpha1.SessionStatus) { applyOutcome(st, err, nil, "", deadlineExceeded) }, runTerminal, 0
 	}
 	toolset := cmp.Or(obj.Spec.Toolset, r.opts.DefaultToolset)
 	harness, err := r.opts.HarnessFactory(toolset)
@@ -466,16 +466,18 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		}
 	}
 
-	finishTool := ao.NewFinishTool()
+	var (
+		finishSummary string
+		prRequest     *ao.OpenPullRequestRequest
+	)
 	extra := []tools.Tool{
-		finishTool,
+		ao.NewFinishTool(),
 		ao.NewGetContextSizeTool(func(context.Context) (ao.ContextSize, error) {
 			return r.contextSizeFor(sess), nil
 		}),
 	}
-	var prTool *ao.OpenPullRequestTool
 	if obj.Spec.AllowPullRequest {
-		prTool = ao.NewOpenPullRequestTool(ao.OpenPullRequestExpectation{Repository: obj.Spec.Repository, Branch: obj.Spec.Branch})
+		prTool := ao.NewOpenPullRequestTool(ao.OpenPullRequestExpectation{Repository: obj.Spec.Repository, Branch: obj.Spec.Branch})
 		if obj.Spec.RunID != "" && r.opts.OpenPullRequest != nil {
 			prTool = prTool.WithOpener(func(toolCtx context.Context, req ao.OpenPullRequestRequest) (*ao.OpenPullRequestResult, error) {
 				return r.opts.OpenPullRequest(toolCtx, obj, req)
@@ -520,7 +522,23 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 			return r.deliverPendingMessages(msgCtx, obj, s)
 		})
 	}
-	harness = harness.WithExtraTools(extra...)
+	harness = harness.WithExtraTools(extra...).WithExtraToolHook(func(_ context.Context, tool tools.Tool, toolErr error) {
+		switch t := tool.(type) {
+		case *ao.FinishTool:
+			if errors.Is(toolErr, session.ErrSessionFinished) {
+				finishSummary = t.Summary
+			}
+		case *ao.OpenPullRequestTool:
+			if errors.Is(toolErr, session.ErrPullRequestRequested) {
+				prRequest = &ao.OpenPullRequestRequest{
+					Repository: t.Repository,
+					Branch:     t.Branch,
+					Title:      t.Title,
+					Body:       t.Body,
+				}
+			}
+		}
+	})
 	maxTurns := cmp.Or(obj.Spec.MaxTurns, r.opts.DefaultMaxTurns, harness.RunOptions().MaxTurns)
 	if maxTurns < 0 {
 		harness = harness.WithTurnBudget(session.NewTurnBudget(0))
@@ -598,7 +616,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 	}
 	return func(st *herorunv1alpha1.SessionStatus) {
 		r.recordMetrics(st, sess, model)
-		applyOutcome(st, err, prTool, finishTool, deadlineExceeded)
+		applyOutcome(st, err, prRequest, finishSummary, deadlineExceeded)
 	}, runTerminal, 0
 }
 
@@ -1795,18 +1813,16 @@ func (r *Reconciler) updateStatus(ctx context.Context, obj *herorunv1alpha1.Sess
 	})
 }
 
-func applyOutcome(st *herorunv1alpha1.SessionStatus, turnErr error, prTool *ao.OpenPullRequestTool, finishTool *ao.FinishTool, deadlineExceeded bool) {
+func applyOutcome(st *herorunv1alpha1.SessionStatus, turnErr error, prRequest *ao.OpenPullRequestRequest, finishSummary string, deadlineExceeded bool) {
 	switch {
 	case errors.Is(turnErr, session.ErrPullRequestRequested):
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomePullRequest
-		if prTool != nil {
-			st.PRTitle, st.PRBody = prTool.Title, prTool.Body
+		if prRequest != nil {
+			st.PRTitle, st.PRBody = prRequest.Title, prRequest.Body
 		}
 	case errors.Is(turnErr, session.ErrSessionFinished):
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomeFinished
-		if finishTool != nil {
-			st.Summary = finishTool.Summary
-		}
+		st.Summary = finishSummary
 	case turnErr == nil:
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomeCompleted
 	case errors.Is(turnErr, session.ErrMaxTurns):

@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2166,6 +2167,9 @@ type Harness struct {
 	// extraTools holds run-scoped tools attached to this harness instance.
 	extraTools []tools.Tool
 
+	// extraToolHook observes each extra tool invocation after it runs.
+	extraToolHook func(ctx context.Context, tool tools.Tool, err error)
+
 	// messageSource delivers pending messages to the session before each model call.
 	messageSource MessageSource
 }
@@ -2233,10 +2237,23 @@ func (h *Harness) TurnBudget() *TurnBudget {
 // tools with a clone of extra. During tool execution, extra tools take
 // precedence over tools with the same name in h's [tools.Registry]. Extra tools
 // do not provision a sandbox on demand. When invoked, they receive h's sandbox
-// override or the session's active sandbox, or nil when neither is set.
+// override or the session's active sandbox, or nil when neither is set. Each
+// invocation clones the registered tool struct with exported fields zeroed and
+// unexported configuration fields preserved before unmarshaling arguments.
 func (h *Harness) WithExtraTools(extra ...tools.Tool) *Harness {
 	c := *h
 	c.extraTools = slices.Clone(extra)
+	return &c
+}
+
+// WithExtraToolHook returns a shallow copy of h configured with fn. After an
+// extra tool runs, h calls fn with the final per-call [tools.Tool] invocation
+// and its error. It skips fn when argument parsing fails, and on a dead-sandbox
+// retry it calls fn once with the retried invocation. Passing nil clears the
+// hook.
+func (h *Harness) WithExtraToolHook(fn func(ctx context.Context, tool tools.Tool, err error)) *Harness {
+	c := *h
+	c.extraToolHook = fn
 	return &c
 }
 
@@ -2595,25 +2612,23 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 			toolMsg = llm.Message{Role: "tool", ToolCallID: tc.ID, Content: &content}
 		} else if extraTool := h.findExtraTool(tc.Function.Name); extraTool != nil {
 			events.ToolCallStarted(ctx, tc)
-			args := tc.Function.Arguments
-			if args == "" {
-				args = "{}"
+			var sb tools.Sandbox
+			if h.sandboxOverride != nil {
+				sb = h.sandboxOverride
+			} else if active := session.ActiveSandbox(); active != nil {
+				sb = active
 			}
-			if err := json.Unmarshal([]byte(args), extraTool); err != nil {
-				callErr = fmt.Errorf("failed to parse arguments: %w", err)
-			} else {
-				var sb tools.Sandbox
-				if h.sandboxOverride != nil {
-					sb = h.sandboxOverride
-				} else if active := session.ActiveSandbox(); active != nil {
-					sb = active
+			var lastInvocation tools.Tool
+			toolMsg, callErr = h.callWithSandboxRetry(ctx, session, tc.Function.Name, sb, func(s tools.Sandbox) (llm.Message, error) {
+				invocation, err := parseToolInvocation(extraTool, tc.Function.Arguments)
+				if err != nil {
+					return llm.Message{}, err
 				}
-				toolMsg, callErr = h.callWithSandboxRetry(ctx, session, tc.Function.Name, sb, func(s tools.Sandbox) (llm.Message, error) {
-					if err := json.Unmarshal([]byte(args), extraTool); err != nil {
-						return llm.Message{}, fmt.Errorf("failed to parse arguments: %w", err)
-					}
-					return extraTool.Run(ctx, s)
-				})
+				lastInvocation = invocation
+				return invocation.Run(ctx, s)
+			})
+			if h.extraToolHook != nil && lastInvocation != nil {
+				h.extraToolHook(ctx, lastInvocation, callErr)
 			}
 			events.ToolCallFinished(ctx, tc, callErr)
 		} else {
@@ -2684,6 +2699,50 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 	return nil
 }
 
+var errInvalidToolArguments = errors.New("failed to parse arguments")
+
+// parseToolInvocation clones template into a fresh [tools.Tool] instance with
+// all exported fields zeroed and unexported configuration fields preserved,
+// then unmarshals rawArgs into the clone.
+func parseToolInvocation(template tools.Tool, rawArgs string) (tools.Tool, error) {
+	if template == nil {
+		return nil, errors.New("tool is nil")
+	}
+	rv := reflect.ValueOf(template)
+	isPtr := rv.Kind() == reflect.Pointer
+	elem := rv
+	if isPtr {
+		if rv.IsNil() {
+			return nil, fmt.Errorf("tool %T is nil", template)
+		}
+		elem = rv.Elem()
+	}
+
+	clone := reflect.New(elem.Type())
+	clone.Elem().Set(elem)
+	if elem.Kind() == reflect.Struct {
+		dst := clone.Elem()
+		t := dst.Type()
+		for i := range dst.NumField() {
+			if t.Field(i).IsExported() {
+				dst.Field(i).SetZero()
+			}
+		}
+	}
+
+	if rawArgs == "" {
+		rawArgs = "{}"
+	}
+	if err := json.Unmarshal([]byte(rawArgs), clone.Interface()); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidToolArguments, err)
+	}
+
+	if isPtr {
+		return clone.Interface().(tools.Tool), nil
+	}
+	return clone.Elem().Interface().(tools.Tool), nil
+}
+
 func isControlFlowErr(err error) bool {
 	return errors.Is(err, ErrSessionFinished) ||
 		errors.Is(err, ErrPullRequestRequested) ||
@@ -2694,7 +2753,7 @@ func isControlFlowErr(err error) bool {
 // the active sandbox died, drops it, creates a new sandbox on demand, and retries the call once.
 func (h *Harness) callWithSandboxRetry(ctx context.Context, session *Session, toolName string, initialSb tools.Sandbox, callFn func(sb tools.Sandbox) (llm.Message, error)) (llm.Message, error) {
 	msg, callErr := callFn(initialSb)
-	if callErr != nil && ctx.Err() == nil && !isControlFlowErr(callErr) {
+	if callErr != nil && ctx.Err() == nil && !isControlFlowErr(callErr) && !errors.Is(callErr, errInvalidToolArguments) {
 		if sb, ok := initialSb.(*Sandbox); ok {
 			owner := session.SandboxOwner()
 			if owner.harness == nil {

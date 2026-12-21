@@ -57,7 +57,7 @@ func TestGetPullRequestTool(t *testing.T) {
 		}
 	})
 
-	t.Run("returns JSON details and resets number across calls", func(t *testing.T) {
+	t.Run("returns JSON details", func(t *testing.T) {
 		const repoURL = "https://github.com/gke-labs/test-repo"
 		fake := forge.NewFake()
 		fake.SetPullRequests(repoURL, []forge.PullRequest{{Number: 42, Title: "Speed up parser", State: "open"}})
@@ -89,14 +89,6 @@ func TestGetPullRequestTool(t *testing.T) {
 			len(got.ReviewComments) != 1 || got.ReviewComments[0].ID != 501 ||
 			len(got.Checks) != 1 || got.Checks[0].Conclusion != "success" {
 			t.Fatalf("unexpected details: %+v", got)
-		}
-
-		// Reused tool with empty JSON must not carry over number=42.
-		if err := json.Unmarshal([]byte(`{}`), tool); err != nil {
-			t.Fatalf("Unmarshal second call: %v", err)
-		}
-		if _, err := tool.Run(ctx, nil); err == nil || !strings.Contains(err.Error(), "invalid pull request number") {
-			t.Fatalf("second Run err = %v, want invalid pull request number", err)
 		}
 	})
 }

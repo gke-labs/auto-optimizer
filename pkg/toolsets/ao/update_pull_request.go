@@ -16,7 +16,6 @@ package ao
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -76,26 +75,6 @@ type UpdatePullRequestTool struct {
 // requests through update.
 func NewUpdatePullRequestTool(update UpdatePullRequestFunc) *UpdatePullRequestTool {
 	return &UpdatePullRequestTool{update: update}
-}
-
-// UnmarshalJSON decodes tool arguments into a fresh struct and overwrites
-// Number, Title, and Body. Overwriting every field clears omitted optional
-// arguments from prior calls while preserving the decoded values across
-// dead-sandbox retries of [UpdatePullRequestTool.Run].
-func (t *UpdatePullRequestTool) UnmarshalJSON(data []byte) error {
-	type args struct {
-		Number int     `json:"number"`
-		Title  *string `json:"title,omitempty"`
-		Body   *string `json:"body,omitempty"`
-	}
-	var a args
-	if err := json.Unmarshal(data, &a); err != nil {
-		return err
-	}
-	t.Number = a.Number
-	t.Title = a.Title
-	t.Body = a.Body
-	return nil
 }
 
 // Schema returns the LLM tool definition for the update_pull_request tool.

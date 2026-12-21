@@ -102,15 +102,14 @@ func (t *WaitTool) Schema() llm.Tool {
 	}
 }
 
-// Run parses and validates the wait arguments, clears the input fields for
-// reuse, and calls the configured [WaitFunc]. When the caller omits all wakeup
-// conditions, Run defaults Timeout to [DefaultWaitTimeout].
+// Run parses and validates the wait arguments and calls the configured
+// [WaitFunc]. When the caller omits all wakeup conditions, Run defaults Timeout
+// to [DefaultWaitTimeout].
 func (t *WaitTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	rawTimeout := strings.TrimSpace(t.Timeout)
 	rawUntil := strings.TrimSpace(t.Until)
 	rawCron := strings.TrimSpace(t.Cron)
 	rawPRs := t.PullRequests
-	t.Timeout, t.Until, t.Cron, t.PullRequests = "", "", "", nil
 
 	if t.waiter == nil {
 		return llm.Message{}, errors.New("cannot call wait: session belongs to no run")

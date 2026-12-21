@@ -108,13 +108,12 @@ func (t *ListPullRequestsTool) Schema() llm.Tool {
 	}
 }
 
-// Run clears the input fields for reuse, validates State and Limit, calls the
-// configured [ListPullRequestsFunc], filters the results, and returns compact
-// [PullRequestSummary] records as indented JSON. It returns an error when the
-// session belongs to no run, State is unrecognized, or Limit is not positive.
+// Run validates State and Limit, calls the configured [ListPullRequestsFunc],
+// filters the results, and returns compact [PullRequestSummary] records as
+// indented JSON. It returns an error when the session belongs to no run, State
+// is unrecognized, or Limit is not positive.
 func (t *ListPullRequestsTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	stateFilter, headPrefix, limitPtr := strings.ToLower(strings.TrimSpace(t.State)), t.HeadPrefix, t.Limit
-	t.State, t.HeadPrefix, t.Limit = "", "", nil
 
 	if t.lister == nil {
 		return llm.Message{}, errors.New("cannot call list_pull_requests: session belongs to no run")

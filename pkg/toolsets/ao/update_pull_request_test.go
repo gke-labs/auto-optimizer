@@ -110,10 +110,10 @@ func TestUpdatePullRequestTool_Run(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves arguments on retry and resets omitted fields on next unmarshal", func(t *testing.T) {
+	t.Run("invokes callback with decoded arguments and preserves values on retry", func(t *testing.T) {
 		var calls []UpdatePullRequestRequest
 		failOnce := true
-		tool := NewUpdatePullRequestTool(func(_ context.Context, _ tools.Sandbox, req UpdatePullRequestRequest) (*UpdatePullRequestResult, error) {
+		updateFn := func(_ context.Context, _ tools.Sandbox, req UpdatePullRequestRequest) (*UpdatePullRequestResult, error) {
 			calls = append(calls, req)
 			if failOnce {
 				failOnce = false
@@ -125,15 +125,15 @@ func TestUpdatePullRequestTool_Run(t *testing.T) {
 				Branch:  "auto-optimizer/goal/run-1",
 				HeadSHA: "abcdef1234567890",
 			}, nil
-		})
+		}
 
+		tool := NewUpdatePullRequestTool(updateFn)
 		if err := json.Unmarshal([]byte(`{"number":42,"title":"Updated title","body":"Updated body"}`), tool); err != nil {
 			t.Fatalf("unmarshal 1: %v", err)
 		}
 		if _, err := tool.Run(ctx, cleanSB); err == nil || !strings.Contains(err.Error(), "sandbox connection lost") {
 			t.Fatalf("Run 1 (transient failure) err = %v, want sandbox connection lost", err)
 		}
-		// Retry Run without re-unmarshaling (as callWithSandboxRetry does).
 		msg, err := tool.Run(ctx, cleanSB)
 		if err != nil {
 			t.Fatalf("Run 1 retry: %v", err)
@@ -147,11 +147,11 @@ func TestUpdatePullRequestTool_Run(t *testing.T) {
 			}
 		}
 
-		// Subsequent unmarshal without title/body clears prior optional fields.
-		if err := json.Unmarshal([]byte(`{"number":42}`), tool); err != nil {
+		tool2 := NewUpdatePullRequestTool(updateFn)
+		if err := json.Unmarshal([]byte(`{"number":42}`), tool2); err != nil {
 			t.Fatalf("unmarshal 2: %v", err)
 		}
-		if _, err := tool.Run(ctx, cleanSB); err != nil {
+		if _, err := tool2.Run(ctx, cleanSB); err != nil {
 			t.Fatalf("Run 2: %v", err)
 		}
 		if len(calls) != 3 {
@@ -163,15 +163,7 @@ func TestUpdatePullRequestTool_Run(t *testing.T) {
 			}
 		}
 		if calls[2].Number != 42 || calls[2].Title != nil || calls[2].Body != nil {
-			t.Errorf("call 3 = %+v, want number=42 with nil title and body after unmarshal", calls[2])
-		}
-
-		// Subsequent unmarshal omitting number resets Number to 0.
-		if err := json.Unmarshal([]byte(`{}`), tool); err != nil {
-			t.Fatalf("unmarshal 3: %v", err)
-		}
-		if _, err := tool.Run(ctx, cleanSB); err == nil || !strings.Contains(err.Error(), "must be positive") {
-			t.Fatalf("Run 3 err = %v, want must be positive after unmarshal reset", err)
+			t.Errorf("call 3 = %+v, want number=42 with nil title and body", calls[2])
 		}
 	})
 }

@@ -68,13 +68,12 @@ func (t *GetPullRequestTool) Schema() llm.Tool {
 	}
 }
 
-// Run clears Number for reuse, validates that Number is positive, calls the
-// configured [GetPullRequestFunc], and returns the details as indented JSON. It
-// returns an error when the session belongs to no run, Number is not positive,
-// or the callback returns nil details.
+// Run validates that Number is positive, calls the configured
+// [GetPullRequestFunc], and returns the details as indented JSON. It returns an
+// error when the session belongs to no run, Number is not positive, or the
+// callback returns nil details.
 func (t *GetPullRequestTool) Run(ctx context.Context, _ tools.Sandbox) (llm.Message, error) {
 	number := t.Number
-	t.Number = 0
 
 	if t.getter == nil {
 		return llm.Message{}, errors.New("cannot call get_pull_request: session belongs to no run")
