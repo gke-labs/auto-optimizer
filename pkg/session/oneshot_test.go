@@ -162,7 +162,8 @@ func TestOneShot_FakeEliza(t *testing.T) {
 }
 
 type fakeFinishTool struct {
-	Summary string `json:"summary"`
+	onFinish func(string)
+	Summary  string `json:"summary"`
 }
 
 func (f *fakeFinishTool) Schema() llm.Tool {
@@ -175,6 +176,9 @@ func (f *fakeFinishTool) Schema() llm.Tool {
 }
 
 func (f *fakeFinishTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
+	if f.onFinish != nil {
+		f.onFinish(f.Summary)
+	}
 	content := f.Summary
 	return llm.Message{Content: &content}, ErrSessionFinished
 }
@@ -298,7 +302,8 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 	baseRegistry := tools.NewRegistry()
 	baseHarness := NewHarness(scripted, nil, baseRegistry, RunOptions{})
 
-	finishTool := &fakeFinishTool{}
+	var gotSummary string
+	finishTool := &fakeFinishTool{onFinish: func(summary string) { gotSummary = summary }}
 	runHarness := baseHarness.WithExtraTools(finishTool)
 
 	// Verify original harness was not mutated
@@ -331,9 +336,12 @@ func TestHarness_WithExtraTools_RunScopedTool_FinishesSession(t *testing.T) {
 		t.Fatalf("RunTurn err = %v, want ErrSessionFinished", err)
 	}
 
-	// Verify finishTool captured arguments
-	if finishTool.Summary != "session completed" {
-		t.Errorf("finishTool.Summary = %q, want 'session completed'", finishTool.Summary)
+	// Verify finishTool captured arguments without mutating the registered prototype
+	if gotSummary != "session completed" {
+		t.Errorf("finishTool summary = %q, want 'session completed'", gotSummary)
+	}
+	if finishTool.Summary != "" {
+		t.Errorf("finishTool.Summary = %q, want empty", finishTool.Summary)
 	}
 
 	// Verify transcript in session history contains the tool result
@@ -426,5 +434,77 @@ func TestHarness_WithExtraTools_OrdinaryError_ContinuesSession(t *testing.T) {
 	// Verify assistant received next turn and stopped with finalReply
 	if len(events.assistantMessages) == 0 || events.assistantMessages[len(events.assistantMessages)-1] != finalReply {
 		t.Errorf("expected final assistant message %q, got %v", finalReply, events.assistantMessages)
+	}
+}
+
+type recordingArgsTool struct {
+	prefix string
+	onCall func(recordingArgsTool)
+
+	First  string   `json:"first"`
+	Second string   `json:"second"`
+	Count  *int     `json:"count"`
+	Items  []string `json:"items"`
+}
+
+func (r *recordingArgsTool) Schema() llm.Tool {
+	return llm.Tool{Type: "function", Function: llm.ToolFunction{Name: "record_args"}}
+}
+
+func (r *recordingArgsTool) Run(_ context.Context, _ tools.Sandbox) (llm.Message, error) {
+	r.onCall(*r)
+	content := "ok"
+	return llm.Message{Content: &content}, nil
+}
+
+func TestHarness_WithExtraTools_FreshInvocationPerCall(t *testing.T) {
+	ctx := t.Context()
+	done := "done"
+	scripted := &scriptedLLM{
+		responses: []*llm.ChatCompletionResponse{
+			{
+				ID: "calls",
+				Choices: []llm.Choice{{
+					Message: llm.Message{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{
+							{ID: "call-1", Type: "function", Function: llm.FunctionCall{Name: "record_args", Arguments: `{"first":"alpha","second":"beta","count":7,"items":["a","b"]}`}},
+							{ID: "call-2", Type: "function", Function: llm.FunctionCall{Name: "record_args", Arguments: `{"first":"poison","count":"bad"}`}},
+							{ID: "call-3", Type: "function", Function: llm.FunctionCall{Name: "record_args", Arguments: `{"first":"gamma"}`}},
+						},
+					},
+					FinishReason: "tool_calls",
+				}},
+			},
+			{ID: "done", Choices: []llm.Choice{{Message: llm.Message{Role: "assistant", Content: &done}, FinishReason: "stop"}}},
+		},
+	}
+
+	var calls []recordingArgsTool
+	proto := &recordingArgsTool{
+		prefix: "cfg",
+		Second: "preset",
+		onCall: func(got recordingArgsTool) { calls = append(calls, got) },
+	}
+	h := NewHarness(scripted, nil, tools.NewRegistry(), RunOptions{}).WithExtraTools(proto)
+	sess, err := h.NewSession(ctx, NewFileStore(t.TempDir()), "freshsess", Metadata{})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if err := h.RunTurn(ctx, sess, "run calls", &recordingEvents{}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want 2 (malformed call-2 must not run)", len(calls))
+	}
+	if calls[0].prefix != "cfg" || calls[0].First != "alpha" || calls[0].Second != "beta" || calls[0].Count == nil || *calls[0].Count != 7 || len(calls[0].Items) != 2 {
+		t.Errorf("call[0] = %+v, want cfg/alpha/beta/7/[a b]", calls[0])
+	}
+	if calls[1].prefix != "cfg" || calls[1].First != "gamma" || calls[1].Second != "" || calls[1].Count != nil || calls[1].Items != nil {
+		t.Errorf("call[1] = %+v, want cfg/gamma/''/nil/nil", calls[1])
+	}
+	if proto.First != "" || proto.Second != "preset" || proto.Count != nil || proto.Items != nil {
+		t.Errorf("registered prototype was mutated: %+v", proto)
 	}
 }

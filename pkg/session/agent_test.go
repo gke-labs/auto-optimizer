@@ -1016,8 +1016,7 @@ func TestEnsureSandbox_OnDemandWithCustomOptionsAndPreparer(t *testing.T) {
 }
 
 type mockControlPlaneTool struct {
-	calledWithSb tools.Sandbox
-	called       bool
+	onRun func(tools.Sandbox)
 }
 
 func (m *mockControlPlaneTool) Schema() llm.Tool {
@@ -1031,8 +1030,9 @@ func (m *mockControlPlaneTool) Schema() llm.Tool {
 }
 
 func (m *mockControlPlaneTool) Run(ctx context.Context, sb tools.Sandbox) (llm.Message, error) {
-	m.called = true
-	m.calledWithSb = sb
+	if m.onRun != nil {
+		m.onRun(sb)
+	}
 	if sb != nil {
 		return llm.Message{}, fmt.Errorf("expected sb == nil, got %v", sb)
 	}
@@ -1042,7 +1042,9 @@ func (m *mockControlPlaneTool) Run(ctx context.Context, sb tools.Sandbox) (llm.M
 
 func TestControlPlaneTool_RunsBeforeSandboxExists(t *testing.T) {
 	ctx := t.Context()
-	cpTool := &mockControlPlaneTool{}
+	var called bool
+	var calledWithSb tools.Sandbox
+	cpTool := &mockControlPlaneTool{onRun: func(sb tools.Sandbox) { called, calledWithSb = true, sb }}
 
 	done := "done"
 	mockLLM := &scriptedLLM{
@@ -1100,11 +1102,11 @@ func TestControlPlaneTool_RunsBeforeSandboxExists(t *testing.T) {
 		t.Fatalf("RunTurn: %v", err)
 	}
 
-	if !cpTool.called {
+	if !called {
 		t.Fatal("expected mock_cp_tool to be called")
 	}
-	if cpTool.calledWithSb != nil {
-		t.Errorf("expected mock_cp_tool to receive nil Sandbox, got %v", cpTool.calledWithSb)
+	if calledWithSb != nil {
+		t.Errorf("expected mock_cp_tool to receive nil Sandbox, got %v", calledWithSb)
 	}
 }
 

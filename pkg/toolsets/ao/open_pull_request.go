@@ -77,6 +77,7 @@ type OpenPullRequestFunc func(ctx context.Context, req OpenPullRequestRequest) (
 type OpenPullRequestTool struct {
 	expected OpenPullRequestExpectation
 	opener   OpenPullRequestFunc
+	recorded *OpenPullRequestRequest
 
 	// Repository is the target repository URL. Run defaults it when empty.
 	Repository string `json:"repository,omitempty"`
@@ -93,6 +94,7 @@ type OpenPullRequestTool struct {
 func NewOpenPullRequestTool(expected OpenPullRequestExpectation) *OpenPullRequestTool {
 	return &OpenPullRequestTool{
 		expected: expected,
+		recorded: new(OpenPullRequestRequest),
 	}
 }
 
@@ -150,9 +152,9 @@ func (t *OpenPullRequestTool) Schema() llm.Tool {
 // Branch fields to the expected values and rejects mismatched values or a
 // blank title. When [OpenPullRequestTool.WithOpener] sets a callback, Run
 // clears the input fields for reuse, invokes the callback inline, and keeps the
-// session running. Otherwise Run returns [session.ErrPullRequestRequested] so
-// the control plane ends the session, pushes commits, and opens the pull
-// request.
+// session running. Otherwise Run records the validated request and returns
+// [session.ErrPullRequestRequested] so the control plane ends the session,
+// pushes commits, and opens the pull request.
 func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (llm.Message, error) {
 	repo, branch, title, body := t.Repository, t.Branch, t.Title, t.Body
 	if t.opener != nil {
@@ -183,6 +185,14 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 	}
 
 	if t.opener == nil {
+		if t.recorded != nil {
+			*t.recorded = OpenPullRequestRequest{
+				Repository: repo,
+				Branch:     branch,
+				Title:      title,
+				Body:       body,
+			}
+		}
 		content := "Pull request recorded. The control plane will review and push your changes."
 		return llm.Message{
 			Role:    "tool",
@@ -205,6 +215,21 @@ func (t *OpenPullRequestTool) Run(ctx context.Context, sandbox tools.Sandbox) (l
 		Role:    "tool",
 		Content: &content,
 	}, nil
+}
+
+// RecordedRequest returns the validated pull request parameters captured by the
+// most recent [OpenPullRequestTool.Run] call when no inline opener is set,
+// including calls executed on cloned invocations of t.
+func (t *OpenPullRequestTool) RecordedRequest() OpenPullRequestRequest {
+	if t.recorded != nil {
+		return *t.recorded
+	}
+	return OpenPullRequestRequest{
+		Repository: t.Repository,
+		Branch:     t.Branch,
+		Title:      t.Title,
+		Body:       t.Body,
+	}
 }
 
 func checkCleanWorkingTree(ctx context.Context, sandbox tools.Sandbox, toolName string) error {

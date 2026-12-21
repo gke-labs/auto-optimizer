@@ -1707,12 +1707,13 @@ func applyOutcome(st *herorunv1alpha1.SessionStatus, turnErr error, prTool *ao.O
 	case errors.Is(turnErr, session.ErrPullRequestRequested):
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomePullRequest
 		if prTool != nil {
-			st.PRTitle, st.PRBody = prTool.Title, prTool.Body
+			req := prTool.RecordedRequest()
+			st.PRTitle, st.PRBody = req.Title, req.Body
 		}
 	case errors.Is(turnErr, session.ErrSessionFinished):
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomeFinished
 		if finishTool != nil {
-			st.Summary = finishTool.Summary
+			st.Summary = finishTool.RecordedSummary()
 		}
 	case turnErr == nil:
 		st.Phase, st.Outcome = herorunv1alpha1.SessionPhaseSucceeded, herorunv1alpha1.SessionOutcomeCompleted

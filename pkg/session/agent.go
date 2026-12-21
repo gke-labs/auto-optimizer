@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2515,8 +2516,9 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 			if args == "" {
 				args = "{}"
 			}
-			if err := json.Unmarshal([]byte(args), extraTool); err != nil {
-				callErr = fmt.Errorf("failed to parse arguments: %w", err)
+			invocation, err := newExtraToolInvocation(extraTool, args)
+			if err != nil {
+				callErr = err
 			} else {
 				var sb tools.Sandbox
 				if h.sandboxOverride != nil {
@@ -2525,10 +2527,16 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 					sb = active
 				}
 				toolMsg, callErr = h.callWithSandboxRetry(ctx, session, tc.Function.Name, sb, func(s tools.Sandbox) (llm.Message, error) {
-					if err := json.Unmarshal([]byte(args), extraTool); err != nil {
-						return llm.Message{}, fmt.Errorf("failed to parse arguments: %w", err)
+					inv := invocation
+					if inv == nil {
+						var err error
+						inv, err = newExtraToolInvocation(extraTool, args)
+						if err != nil {
+							return llm.Message{}, err
+						}
 					}
-					return extraTool.Run(ctx, s)
+					invocation = nil
+					return inv.Run(ctx, s)
 				})
 			}
 			events.ToolCallFinished(ctx, tc, callErr)
@@ -2598,6 +2606,28 @@ func (h *Harness) executeToolCalls(ctx context.Context, session *Session, events
 	}
 
 	return nil
+}
+
+// newExtraToolInvocation clones extraTool into a fresh struct instance, zeroes
+// its exported argument fields while preserving unexported configuration and
+// callbacks, and unmarshals args into the clone.
+func newExtraToolInvocation(extraTool tools.Tool, args string) (tools.Tool, error) {
+	v := reflect.ValueOf(extraTool)
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return nil, fmt.Errorf("extra tool %T must be a non-nil pointer to a struct", extraTool)
+	}
+	inv := reflect.New(v.Elem().Type())
+	inv.Elem().Set(v.Elem())
+	for i := range inv.Elem().NumField() {
+		if f := inv.Elem().Field(i); f.CanSet() {
+			f.SetZero()
+		}
+	}
+	tool := inv.Interface().(tools.Tool)
+	if err := json.Unmarshal([]byte(args), tool); err != nil {
+		return nil, fmt.Errorf("failed to parse arguments: %w", err)
+	}
+	return tool, nil
 }
 
 func isControlFlowErr(err error) bool {
