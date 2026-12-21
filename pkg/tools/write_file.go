@@ -81,11 +81,11 @@ func (t *WriteFileTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, 
 	}
 
 	log.Info("writing file in sandbox", "path", p)
-	response, err := execBounded(ctx, sandbox, "write", ExecCommandOptions{
+	response, err := ExecBounded(ctx, sandbox, "write", ExecCommandOptions{
 		// We use cat instead of tee, to avoid echoing the file
 		Command: []string{"sh", "-c", "cat > \"$1\"", "--", p},
 		Stdin:   bytes.NewBufferString(t.Content),
-	}, captureOnError)
+	}, CaptureOnError)
 	if err != nil {
 		return llm.Message{}, err
 	}

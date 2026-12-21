@@ -121,9 +121,9 @@ func TestToolOutputBounds(t *testing.T) {
 		return len(entries), stdoutSize, stderrSize
 	}
 
-	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", maxToolOutputSize)
+	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", MaxOutputSize)
 	execErr := errors.New("sandbox exec failed")
-	exactO, exactE := strings.Repeat("o", maxToolOutputSize), strings.Repeat("e", maxToolOutputSize)
+	exactO, exactE := strings.Repeat("o", MaxOutputSize), strings.Repeat("e", MaxOutputSize)
 	pad := strings.Repeat("x", 4096)
 	overO, overE := exactO+pad, exactE+pad
 	mkdirResp := []fakeResponse{{result: &ExecCommandResult{Stdout: pad, Stderr: pad}}}

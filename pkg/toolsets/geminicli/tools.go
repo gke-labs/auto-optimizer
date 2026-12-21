@@ -26,8 +26,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
@@ -41,94 +39,30 @@ import (
 // as images/geminicli-toolbox/Dockerfile does.
 const ToolboxBinary = "geminicli-toolbox"
 
-func closeAndRemoveTempFile(ctx context.Context, f *os.File) {
-	if err := f.Close(); err != nil {
-		scoped.Log(ctx).V(2).Info("failed to close toolbox output file", "path", f.Name(), "error", err)
-	}
-	if err := os.Remove(f.Name()); err != nil && !os.IsNotExist(err) {
-		scoped.Log(ctx).V(2).Info("failed to remove toolbox output file", "path", f.Name(), "error", err)
-	}
-}
-
-func readOutputPrefix(f *os.File, limit int64) (string, bool, error) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", false, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return "", false, err
-	}
-	if int64(len(data)) > limit {
-		return string(data[:limit]), true, nil
-	}
-	return string(data), false, nil
-}
-
-// runToolbox executes one toolbox tool inside the sandbox: it sends the tool
-// parameters as JSON on stdin to `geminicli-toolbox <name>` and returns the
-// tool result. It spools stdout and stderr to temporary files and returns at
-// most maxShellOutputSize (8 MiB) bytes per stream. It reports tool failures
-// (non-zero exit) to the model as content so the model can correct its
-// arguments and retry.
+// runToolbox executes one toolbox tool inside the sandbox by sending its JSON
+// parameters on stdin to `geminicli-toolbox <name>`. It delegates output
+// spooling and truncation to [tools.ExecBounded], returning at most
+// [tools.MaxOutputSize] bytes per stream. It reports non-zero exit codes as
+// model-visible content so the model can adjust its arguments and retry.
 func runToolbox(ctx context.Context, sandbox tools.Sandbox, name string, params any) (llm.Message, error) {
-	log := scoped.Log(ctx)
-	log.Info("running toolbox tool in sandbox", "tool.name", name)
+	scoped.Log(ctx).Info("running toolbox tool in sandbox", "tool.name", name)
 
 	payload, err := json.Marshal(params)
 	if err != nil {
 		return llm.Message{}, fmt.Errorf("failed to encode tool parameters: %w", err)
 	}
 
-	stdoutFile, err := os.CreateTemp("", "ao-toolbox-stdout-*")
-	if err != nil {
-		return llm.Message{}, fmt.Errorf("creating toolbox stdout file: %w", err)
-	}
-	defer closeAndRemoveTempFile(ctx, stdoutFile)
-
-	stderrFile, err := os.CreateTemp("", "ao-toolbox-stderr-*")
-	if err != nil {
-		return llm.Message{}, fmt.Errorf("creating toolbox stderr file: %w", err)
-	}
-	defer closeAndRemoveTempFile(ctx, stderrFile)
-
-	res, err := sandbox.ExecCommand(ctx, tools.ExecCommandOptions{
+	res, err := tools.ExecBounded(ctx, sandbox, name, tools.ExecCommandOptions{
 		Command: []string{ToolboxBinary, name},
 		Stdin:   bytes.NewReader(payload),
-		Stdout:  stdoutFile,
-		Stderr:  stderrFile,
-	})
+	}, tools.CaptureStdoutAndError)
 	if err != nil {
 		return llm.Message{}, err
 	}
 
-	stdoutStr, stdoutTrunc, err := readOutputPrefix(stdoutFile, maxShellOutputSize)
-	if err != nil {
-		return llm.Message{}, fmt.Errorf("reading toolbox stdout: %w", err)
-	}
-
-	var stderrStr string
-	var stderrTrunc bool
+	content := res.Stdout
 	if res.ExitCode != 0 {
-		stderrStr, stderrTrunc, err = readOutputPrefix(stderrFile, maxShellOutputSize)
-		if err != nil {
-			return llm.Message{}, fmt.Errorf("reading toolbox stderr: %w", err)
-		}
-	}
-
-	if stdoutTrunc || stderrTrunc {
-		log.Info("truncated toolbox output", "tool.name", name, "exit_code", res.ExitCode, "stdout.truncated", stdoutTrunc, "stderr.truncated", stderrTrunc)
-	}
-
-	if stdoutTrunc {
-		stdoutStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stdoutStr))
-	}
-
-	content := stdoutStr
-	if res.ExitCode != 0 {
-		if stderrTrunc {
-			stderrStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stderrStr))
-		}
-		detail := strings.TrimSpace(strings.Join([]string{stderrStr, stdoutStr}, "\n"))
+		detail := strings.TrimSpace(strings.Join([]string{res.Stderr, res.Stdout}, "\n"))
 		content = fmt.Sprintf("Error: tool %q failed (exit code %d): %s", name, res.ExitCode, detail)
 	}
 	return llm.Message{Content: &content}, nil
