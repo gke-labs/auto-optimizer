@@ -4,9 +4,9 @@ verify: 'test -z "$(gofmt -l .)" && go vet ./... && go test ./...'
 ---
 # Improve Go code reliability
 
-Production Go code under `pkg/` and `cmd/` handles failures, cancellation, and
-restarts cleanly. Services enforce resource bounds and prevent leaked
-goroutines, hung requests, and dropped errors.
+Production Go code under `pkg/`, `cmd/`, and `spiffe/` handles failures,
+cancellation, and restarts cleanly. Services enforce resource bounds and prevent
+leaked goroutines, hung requests, and dropped errors.
 
 Long-lived background loops and servers implement `pkg/service.Service` with a
 `Run(ctx context.Context) error` method. Components register them with
@@ -20,12 +20,22 @@ expected graceful shutdown into a non-zero exit error solely because an active
 RPC or stream is still draining.
 
 HTTP clients and servers enforce explicit timeouts and bounded request or
-response reads. Callers close files, network connections, and response bodies
-reliably on both success and error paths. Error handling preserves root-cause
-chains with `%w` when callers inspect errors. Failure paths report diagnostics
-through `scoped.Log(ctx)` with structured fields. Reconcilers, workflow steps,
-and file-backed state stores remain idempotent and recover safely after crashes
-or partial failures.
+response reads. Outbound HTTP clients reuse the shared `pkg/httpclient` helpers
+instead of adding duplicate timeout or response-read wrappers. Callers that
+bound large or unbounded command or tool output prefer spooling complete streams
+to temporary files and reading bounded prefixes over buffering and truncating in
+memory. Callers close and clean up files, network connections, and response
+bodies reliably on both success and error paths.
+
+Concurrency fixes prefer small `// +immutable` value structs published with
+`atomic.Pointer` over adding extra mutexes when a snapshot model fits. The
+`dev/linters/immutable` analyzer enforces immutability for those structs.
+Changes fix state-isolation bugs structurally at the caller or harness boundary
+instead of repeating per-type boilerplate across implementations. Error handling
+preserves root-cause chains with `%w` when callers inspect errors. Failure paths
+report diagnostics through `scoped.Log(ctx)` with structured fields.
+Reconcilers, workflow steps, and file-backed state stores remain idempotent and
+recover safely after crashes or partial failures.
 
 Each change fixes a concrete reliability defect or missing safeguard confirmed
 in the codebase. Every fix verifies the failure mode with deterministic tests
