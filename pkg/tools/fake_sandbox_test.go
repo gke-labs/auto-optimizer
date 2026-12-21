@@ -17,12 +17,14 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 )
 
 // fakeResponse is a canned result for one fakeSandbox.ExecCommand call.
 type fakeResponse struct {
-	result *ExecCommandResult
-	err    error
+	result     *ExecCommandResult
+	err        error
+	afterWrite func()
 
 	// block, if true, makes ExecCommand ignore result/err and instead block
 	// until the call's context is done, then return its Err(). This lets
@@ -54,8 +56,27 @@ func (f *fakeSandbox) ExecCommand(ctx context.Context, opts ExecCommandOptions) 
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	var res *ExecCommandResult
+	if resp.result != nil {
+		copied := *resp.result
+		for _, s := range []struct {
+			w io.Writer
+			v *string
+		}{{opts.Stdout, &copied.Stdout}, {opts.Stderr, &copied.Stderr}} {
+			if s.w != nil {
+				if _, err := io.WriteString(s.w, *s.v); err != nil {
+					return nil, err
+				}
+				*s.v = ""
+			}
+		}
+		res = &copied
+	}
+	if resp.afterWrite != nil {
+		resp.afterWrite()
+	}
 	if resp.err != nil {
 		return nil, resp.err
 	}
-	return resp.result, nil
+	return res, nil
 }

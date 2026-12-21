@@ -87,6 +87,10 @@ func (s *recordingSandbox) ExecCommand(_ context.Context, opts tools.ExecCommand
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, opts)
 
+	if opts.Stdout != nil {
+		_, err := io.WriteString(opts.Stdout, "Linux fake-test-node 6.6.0 #1 SMP\n")
+		return &tools.ExecCommandResult{}, err
+	}
 	return &tools.ExecCommandResult{
 		Stdout:   "Linux fake-test-node 6.6.0 #1 SMP\n",
 		Stderr:   "",

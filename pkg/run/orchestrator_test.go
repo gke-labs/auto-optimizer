@@ -149,6 +149,31 @@ func (m *mockProcessServer) Execute(ctx context.Context, req *processv1.ExecuteR
 	}, nil
 }
 
+// startFallbackProcessServer delegates Start to Execute for test doubles that
+// implement only unary Execute.
+type startFallbackProcessServer struct{ processv1.ProcessServiceServer }
+
+func (s startFallbackProcessServer) Start(req *processv1.StartRequest, stream processv1.ProcessService_StartServer) error {
+	if err := s.ProcessServiceServer.Start(req, stream); status.Code(err) != codes.Unimplemented {
+		return err
+	}
+	resp, err := s.ProcessServiceServer.Execute(stream.Context(), &processv1.ExecuteRequest{Config: req.GetConfig()})
+	if err != nil {
+		return err
+	}
+	for _, ev := range []*processv1.StartResponse{
+		{Event: &processv1.StartResponse_Init{Init: &processv1.InitEvent{ProcessId: 1}}},
+		{Event: &processv1.StartResponse_Stdout{Stdout: resp.Stdout}},
+		{Event: &processv1.StartResponse_Stderr{Stderr: resp.Stderr}},
+		{Event: &processv1.StartResponse_Exit{Exit: &processv1.ExitEvent{ExitCode: resp.ExitCode}}},
+	} {
+		if err := stream.Send(ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func setupTestHarness(t *testing.T, procSrv processv1.ProcessServiceServer) (*session.Harness, *fakeagents.Clientset, *fakek8s.Clientset) {
 	return setupTestHarnessWithLLM(t, procSrv, nil)
 }
@@ -163,7 +188,7 @@ func setupTestHarnessWithLLM(t *testing.T, procSrv processv1.ProcessServiceServe
 	if procSrv != nil {
 		lis := bufconn.Listen(1024 * 1024)
 		grpcServer := grpc.NewServer()
-		processv1.RegisterProcessServiceServer(grpcServer, procSrv)
+		processv1.RegisterProcessServiceServer(grpcServer, startFallbackProcessServer{procSrv})
 		go func() {
 			_ = grpcServer.Serve(lis)
 		}()

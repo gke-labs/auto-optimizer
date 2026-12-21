@@ -59,10 +59,10 @@ func (t *ListFilesTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, 
 		path = "."
 	}
 	log.Info("listing files in sandbox", "path", path)
-	res, err := sandbox.ExecCommand(ctx, ExecCommandOptions{
+	res, err := execBounded(ctx, sandbox, "ls", ExecCommandOptions{
 		// The -- separator makes execution more robust e.g. if path is "--help"
 		Command: []string{"ls", "-p", "--", path},
-	})
+	}, captureStdoutAndError)
 	if err != nil {
 		return llm.Message{}, err
 	}

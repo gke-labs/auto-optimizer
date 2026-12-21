@@ -19,9 +19,12 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"os"
 
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
+	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 )
 
 // Tool defines the interface for all tools that an LLM can invoke.
@@ -75,4 +78,85 @@ type ExecCommandOptions struct {
 
 	// Stream forces streamed execution via the underlying process service even when all stream fields are nil.
 	Stream bool
+}
+
+// maxToolOutputSize bounds stdout and stderr returned to the model per stream.
+const maxToolOutputSize = 8 * (1 << 20) // 8 MiB
+
+type outputPolicy int
+
+const (
+	captureAll outputPolicy = iota
+	captureStdoutAndError
+	captureOnError
+)
+
+func closeAndRemoveTempFile(ctx context.Context, f *os.File) {
+	if err := f.Close(); err != nil {
+		scoped.Log(ctx).V(2).Info("failed to close tool output file", "path", f.Name(), "error", err)
+	}
+	if err := os.Remove(f.Name()); err != nil && !os.IsNotExist(err) {
+		scoped.Log(ctx).V(2).Info("failed to remove tool output file", "path", f.Name(), "error", err)
+	}
+}
+
+func readOutputPrefix(f *os.File, limit int64) (string, bool, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return "", false, err
+	}
+	if int64(len(data)) > limit {
+		return string(data[:limit]), true, nil
+	}
+	return string(data), false, nil
+}
+
+// execBounded runs opts in sandbox while spooling complete stdout and stderr
+// streams to temporary files, then reads at most maxToolOutputSize bytes from
+// each stream required by policy. It closes and removes both temporary files
+// before returning.
+func execBounded(ctx context.Context, sandbox Sandbox, toolName string, opts ExecCommandOptions, policy outputPolicy) (*ExecCommandResult, error) {
+	stdoutFile, err := os.CreateTemp("", "ao-tool-stdout-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating tool stdout file: %w", err)
+	}
+	defer closeAndRemoveTempFile(ctx, stdoutFile)
+
+	stderrFile, err := os.CreateTemp("", "ao-tool-stderr-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating tool stderr file: %w", err)
+	}
+	defer closeAndRemoveTempFile(ctx, stderrFile)
+
+	opts.Stdout, opts.Stderr = stdoutFile, stderrFile
+	res, err := sandbox.ExecCommand(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	var stdoutStr, stderrStr string
+	var stdoutTrunc, stderrTrunc bool
+	if policy != captureOnError || res.ExitCode != 0 {
+		if stdoutStr, stdoutTrunc, err = readOutputPrefix(stdoutFile, maxToolOutputSize); err != nil {
+			return nil, fmt.Errorf("reading tool stdout: %w", err)
+		}
+	}
+	if policy == captureAll || res.ExitCode != 0 {
+		if stderrStr, stderrTrunc, err = readOutputPrefix(stderrFile, maxToolOutputSize); err != nil {
+			return nil, fmt.Errorf("reading tool stderr: %w", err)
+		}
+	}
+	if stdoutTrunc || stderrTrunc {
+		scoped.Log(ctx).Info("truncated tool output", "tool.name", toolName, "exit_code", res.ExitCode, "stdout.truncated", stdoutTrunc, "stderr.truncated", stderrTrunc)
+	}
+	if stdoutTrunc {
+		stdoutStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stdoutStr))
+	}
+	if stderrTrunc {
+		stderrStr += fmt.Sprintf("\n[Output truncated at %d bytes]", len(stderrStr))
+	}
+	return &ExecCommandResult{Stdout: stdoutStr, Stderr: stderrStr, ExitCode: res.ExitCode}, nil
 }
