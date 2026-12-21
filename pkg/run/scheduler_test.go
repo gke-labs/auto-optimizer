@@ -1242,7 +1242,7 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		t.Fatalf("expected still 1 run while active, got %d (err: %v)", len(runs), err)
 	}
 
-	// 3. Once run 1 finishes with an open PR, the scheduler does not start a new run.
+	// 3. Once run 1 finishes while an open PR exists, the next tick immediately starts a replacement run.
 	runs[0].SetPhase(state.PhaseSucceeded, now)
 	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[0])
 	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
@@ -1254,14 +1254,35 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		t.Fatalf("Tick 3 with open PR: %v", err)
 	}
 	runs, err = scheduler.listRuns(ctx, repo)
-	if err != nil || len(runs) != 1 {
-		t.Fatalf("expected open PR to block new eternal run, got %d runs (err: %v)", len(runs), err)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("expected replacement eternal run with open PR, got %d runs (err: %v)", len(runs), err)
 	}
-	if _, err := scheduler.StartRun(ctx, repo, goalRec.Goal.Name, StartOptions{Reason: "manual"}); !errors.Is(err, ErrOpenPullRequest) {
-		t.Fatalf("expected StartRun to return ErrOpenPullRequest, got %v", err)
+	if runs[1].Phase != state.PhasePending || runs[1].Deadline != nil {
+		t.Errorf("run 2 phase=%s deadline=%v, want Pending and nil", runs[1].Phase, runs[1].Deadline)
+	}
+	if got, ok := scheduler.GoalStatus(repo.Key(), goalRec.Goal.Name); !ok || got.Status != "scheduled" || got.Reason != "eternal goal" {
+		t.Errorf("GoalStatus = %+v (ok=%v), want scheduled/eternal goal", got, ok)
+	}
+	if _, err := scheduler.StartRun(ctx, repo, goalRec.Goal.Name, StartOptions{Reason: "manual"}); !errors.Is(err, ErrActiveRun) {
+		t.Fatalf("expected StartRun while active to return ErrActiveRun, got %v", err)
 	}
 
-	// 4. Once the PR is merged, the next tick starts a new Pending run even on the same hash and commit.
+	// 4. Once run 2 terminates while the PR is still open, StartRun starts a replacement run.
+	runs[1].SetPhase(state.PhaseFailed, now)
+	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[1])
+
+	now = now.Add(time.Minute)
+	run3, err := scheduler.StartRun(ctx, repo, goalRec.Goal.Name, StartOptions{Reason: "manual"})
+	if err != nil {
+		t.Fatalf("StartRun with open PR for eternal goal: %v", err)
+	}
+	if run3.Phase != state.PhasePending || run3.Deadline != nil {
+		t.Errorf("run 3 phase=%s deadline=%v, want Pending and nil", run3.Phase, run3.Deadline)
+	}
+
+	// 5. Once run 3 terminates and its PR is merged, the next tick starts another Pending run.
+	run3.SetPhase(state.PhaseSucceeded, now)
+	saveTestHeroRun(t, ctx, scheduler.Orchestrator, run3)
 	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
 		{Number: 1, Head: "auto-optimizer/always-on/" + runs[0].ID, State: "merged", URL: repo.URL + "/pull/1"},
 	})
@@ -1271,30 +1292,78 @@ func TestScheduler_EternalGoal(t *testing.T) {
 		t.Fatalf("Tick 4 after PR merged: %v", err)
 	}
 	runs, err = scheduler.listRuns(ctx, repo)
-	if err != nil || len(runs) != 2 {
-		t.Fatalf("expected 2 runs after PR merged, got %d (err: %v)", len(runs), err)
+	if err != nil || len(runs) != 4 {
+		t.Fatalf("expected 4 runs after PR merged, got %d (err: %v)", len(runs), err)
 	}
-	if runs[1].Phase != state.PhasePending || runs[1].Deadline != nil {
-		t.Errorf("run 2 phase=%s deadline=%v, want Pending and nil", runs[1].Phase, runs[1].Deadline)
+	if runs[3].Phase != state.PhasePending || runs[3].Deadline != nil {
+		t.Errorf("run 4 phase=%s deadline=%v, want Pending and nil", runs[3].Phase, runs[3].Deadline)
+	}
+}
+
+func TestScheduler_StartRunOpenPullRequest(t *testing.T) {
+	cases := []struct {
+		name    string
+		eternal bool
+		wantErr error
+	}{
+		{name: "non-eternal goal blocked by open PR", eternal: false, wantErr: ErrOpenPullRequest},
+		{name: "eternal goal starts replacement run with open PR", eternal: true, wantErr: nil},
 	}
 
-	// 5. Once run 2 terminates and its PR is closed, the next tick starts another Pending run.
-	runs[1].SetPhase(state.PhaseFailed, now)
-	saveTestHeroRun(t, ctx, scheduler.Orchestrator, runs[1])
-	fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
-		{Number: 2, Head: "auto-optimizer/always-on/" + runs[1].ID, State: "closed", URL: repo.URL + "/pull/2"},
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := state.NewFileStore(t.TempDir())
+			repo := &state.Repo{
+				URL:           "https://github.com/gke-labs/example-repo",
+				Host:          "github.com",
+				Owner:         "gke-labs",
+				Name:          "example-repo",
+				DefaultBranch: "main",
+			}
+			if err := store.PutRepo(ctx, repo); err != nil {
+				t.Fatalf("PutRepo: %v", err)
+			}
+			goalRec := &state.GoalRecord{
+				Goal: &goals.Goal{
+					Name:     "improve-reliability",
+					Body:     "Improve reliability",
+					Hash:     "hash-v1",
+					Schedule: "on-change",
+					Eternal:  tc.eternal,
+				},
+				Hash:       "hash-v1",
+				BaseCommit: "commit-aaa",
+			}
+			if err := store.PutGoal(ctx, repo.Key(), goalRec); err != nil {
+				t.Fatalf("PutGoal: %v", err)
+			}
 
-	now = now.Add(time.Minute)
-	if err := scheduler.Tick(ctx); err != nil {
-		t.Fatalf("Tick 5 after PR closed: %v", err)
-	}
-	runs, err = scheduler.listRuns(ctx, repo)
-	if err != nil || len(runs) != 3 {
-		t.Fatalf("expected 3 runs after PR closed, got %d (err: %v)", len(runs), err)
-	}
-	if runs[2].Phase != state.PhasePending || runs[2].Deadline != nil {
-		t.Errorf("run 3 phase=%s deadline=%v, want Pending and nil", runs[2].Phase, runs[2].Deadline)
+			fakeForge := forge.NewFake()
+			fakeForge.SetPullRequests(repo.URL, []forge.PullRequest{
+				{Number: 706, Head: "auto-optimizer/improve-reliability/20261030T110000Z-0001", State: "open", URL: repo.URL + "/pull/706"},
+			})
+			now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+			scheduler := newTestScheduler(t, SchedulerOptions{
+				Store:    store,
+				Clock:    func() time.Time { return now },
+				ForgeFor: func(string) (forge.Forge, error) { return fakeForge, nil },
+			})
+
+			run, err := scheduler.StartRun(ctx, repo, goalRec.Goal.Name, StartOptions{Reason: "test"})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("StartRun error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if run != nil {
+					t.Errorf("expected nil run on error, got %+v", run)
+				}
+				return
+			}
+			if run == nil || run.Phase != state.PhasePending {
+				t.Fatalf("expected Pending run, got %+v", run)
+			}
+		})
 	}
 }
 

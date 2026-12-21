@@ -74,7 +74,7 @@ func (e *openPullRequestError) Unwrap() error { return ErrOpenPullRequest }
 // ErrActiveRun reports that [Scheduler.StartRun] refused to start a run because the goal already has an active run.
 var ErrActiveRun = errors.New("goal already has an active run")
 
-// ErrOpenPullRequest reports that [Scheduler.StartRun] refused to start a run because the goal already has an open pull request.
+// ErrOpenPullRequest reports that [Scheduler.StartRun] refused to start a run because a non-eternal goal already has an open pull request.
 var ErrOpenPullRequest = errors.New("goal already has an open pull request")
 
 // ErrGoalNotFound reports that [Scheduler.StartRun] could not find the goal in the repository state.
@@ -404,7 +404,8 @@ type StartOptions struct {
 }
 
 // StartRun validates goalName in repo, creates a pending HeroRun, records a created event, and notifies the orchestrator.
-// It returns [ErrGoalNotFound], [ErrActiveRun], or [ErrOpenPullRequest] when the goal cannot start a new run.
+// It returns [ErrGoalNotFound] or [ErrActiveRun] when the goal is missing or already has an active run.
+// For non-eternal goals, it also returns [ErrOpenPullRequest] when the goal already has an open pull request.
 func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName string, opts StartOptions) (*state.Run, error) {
 	if s.Store == nil {
 		return nil, errors.New("state store is required")
@@ -440,11 +441,13 @@ func (s *Scheduler) StartRun(ctx context.Context, repo *state.Repo, goalName str
 		return nil, fmt.Errorf("%w: goal %q has run %s in phase %s", ErrActiveRun, goalName, latestRun.ID, latestRun.Phase)
 	}
 
-	openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
-	if err != nil {
-		scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
-	} else if openPR != nil {
-		return nil, &openPullRequestError{goalName: goalName, pr: openPR}
+	if !goalRec.Goal.Eternal {
+		openPR, err := s.findOpenPullRequest(ctx, repo, goalName)
+		if err != nil {
+			scoped.Log(ctx).Error(err, "listing pull requests; continuing", "repo", repo.URL, "goal", goalName)
+		} else if openPR != nil {
+			return nil, &openPullRequestError{goalName: goalName, pr: openPR}
+		}
 	}
 
 	now := s.now()

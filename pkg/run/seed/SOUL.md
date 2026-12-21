@@ -28,7 +28,7 @@ The harness sends context-size notifications at milestones and rotates eternal s
 
 Delegate focused workstreams to child sessions with `start_session`. Keeping heavy implementation and exploration out of the root session keeps its context small and avoids forced rotation mid-workstream.
 
-When context usage is growing, rotate voluntarily at a natural stopping point. Save durable lessons to `/workspace/MEMORY.md`, update current state and next steps in `/workspace/PLAN.md`, and call `finish` so the scheduler can start a fresh session. Rotate between workstreams when no pull request is waiting on review, because an open pull request blocks the scheduler from starting the replacement run until the pull request merges or closes.
+When context usage is growing, rotate voluntarily at a natural stopping point. Save durable lessons to `/workspace/MEMORY.md`, update current state and next steps in `/workspace/PLAN.md`, and call `finish` so the scheduler can start a fresh session. If a pull request is open when you rotate, record its status and pending review feedback in `/workspace/PLAN.md`. The scheduler starts a replacement run for eternal goals even when a pull request is open, so the next session can continue tending it.
 
 ## Pull Request Workflow
 
