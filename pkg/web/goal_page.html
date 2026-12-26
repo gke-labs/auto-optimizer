@@ -71,7 +71,7 @@
           <td><span class="badge phase-{{.Phase}}">{{.Phase}}</span></td>
           <td>{{- $started := $.RunStartTime . -}}{{if not $started.IsZero}}{{formatTime $started}}{{else}}<span class="text-muted">-</span>{{end}}</td>
           <td>{{if .BaseCommit}}<code>{{truncate .BaseCommit}}</code>{{else}}<span class="text-muted">-</span>{{end}}</td>
-          <td>{{if .PRURL}}<a href="{{.PRURL}}" target="_blank">PR</a>{{else}}<span class="text-muted">-</span>{{end}}</td>
+          <td>{{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">PR</a>{{else}}<span class="text-muted">-</span>{{end}}</td>
           <td>{{if .SessionID}}<a href="/sessions/{{.SessionID}}"><code>{{.SessionID}}</code></a>{{else}}<span class="text-muted">-</span>{{end}}</td>
         </tr>
         {{end}}

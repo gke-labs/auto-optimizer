@@ -44,7 +44,7 @@
     <dd>{{if .Run.Branch}}<code>{{.Run.Branch}}</code>{{else}}<span class="text-muted">-</span>{{end}}</dd>
 
     <dt>Pull Request</dt>
-    <dd>{{if .Run.PRURL}}<a href="{{.Run.PRURL}}" target="_blank">{{.Run.PRURL}}</a>{{else}}<span class="text-muted">-</span>{{end}}</dd>
+    <dd>{{if .Run.PRURL}}<a href="{{.Run.PRURL}}" target="_blank" rel="noopener noreferrer">{{.Run.PRURL}}</a>{{else}}<span class="text-muted">-</span>{{end}}</dd>
 
     <dt>Session Transcript</dt>
     <dd>{{if .Run.SessionID}}<a href="/sessions/{{.Run.SessionID}}">Session {{.Run.SessionID}}</a>{{else}}<span class="text-muted">-</span>{{end}}</dd>

@@ -100,6 +100,7 @@ func TestRenderRepoPage(t *testing.T) {
 	}
 
 	body := rec.Body.String()
+	wantPRLink := `<a href="https://github.com/gke-labs/auto-optimizer/pull/1" target="_blank" rel="noopener noreferrer">PR</a>`
 	for _, expected := range []string{
 		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
 		`<a href="/">Repositories</a>`,
@@ -118,7 +119,7 @@ func TestRenderRepoPage(t *testing.T) {
 		"2026-10-27 09:30:00 UTC",
 		"ao/latency/run-1",
 		"sess-latency-1",
-		"https://github.com/gke-labs/auto-optimizer/pull/1",
+		wantPRLink,
 		`action="/repos/github.com/gke-labs/auto-optimizer/goals/latency/run"`,
 		`<div class="card error-banner" role="alert">`,
 		`<h2>Cannot Start Run</h2>`,
@@ -127,6 +128,9 @@ func TestRenderRepoPage(t *testing.T) {
 		if !strings.Contains(body, expected) {
 			t.Errorf("expected body to contain %q, got:\n%s", expected, body)
 		}
+	}
+	if got := strings.Count(body, wantPRLink); got != 2 {
+		t.Errorf("PR link count = %d, want 2 (goals and recent runs tables)", got)
 	}
 }
 

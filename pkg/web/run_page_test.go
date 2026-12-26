@@ -98,7 +98,7 @@ func TestRenderRunPage(t *testing.T) {
 		`<main class="main-content" data-refresh-interval="2000">`,
 		"commit-base-sha-1234",
 		"ao/optimize-throughput/run-1",
-		"https://github.com/gke-labs/auto-optimizer/pull/42",
+		`<a href="https://github.com/gke-labs/auto-optimizer/pull/42" target="_blank" rel="noopener noreferrer">https://github.com/gke-labs/auto-optimizer/pull/42</a>`,
 		"/sessions/session-opt-42",
 		"Cloning repository at base commit",
 		"Started agent session",
