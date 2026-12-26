@@ -197,17 +197,17 @@ func TestRunToolboxOutputBounds(t *testing.T) {
 				t.Fatalf("Info(%q): %v", entry.Name(), err)
 			}
 			switch {
-			case strings.HasPrefix(entry.Name(), "ao-toolbox-stdout-"):
+			case strings.HasPrefix(entry.Name(), "ao-tool-stdout-"):
 				stdoutSize = info.Size()
-			case strings.HasPrefix(entry.Name(), "ao-toolbox-stderr-"):
+			case strings.HasPrefix(entry.Name(), "ao-tool-stderr-"):
 				stderrSize = info.Size()
 			}
 		}
 		return len(entries), stdoutSize, stderrSize
 	}
-	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", maxShellOutputSize)
+	notice := fmt.Sprintf("\n[Output truncated at %d bytes]", tools.MaxOutputSize)
 	execErr := errors.New("sandbox exec failed")
-	exactA, exactO, exactE := strings.Repeat("a", maxShellOutputSize), strings.Repeat("o", maxShellOutputSize), strings.Repeat("e", maxShellOutputSize)
+	exactA, exactO, exactE := strings.Repeat("a", tools.MaxOutputSize), strings.Repeat("o", tools.MaxOutputSize), strings.Repeat("e", tools.MaxOutputSize)
 	pad := strings.Repeat("x", 4096)
 
 	tests := []struct {

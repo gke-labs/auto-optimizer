@@ -55,9 +55,9 @@ func (t *RunCommand) Run(ctx context.Context, sandbox Sandbox) (llm.Message, err
 	log := scoped.Log(ctx)
 
 	log.Info("executing command in sandbox", "command", t.Command)
-	res, err := sandbox.ExecCommand(ctx, ExecCommandOptions{
+	res, err := ExecBounded(ctx, sandbox, "run_command", ExecCommandOptions{
 		Command: []string{"sh", "-c", t.Command},
-	})
+	}, CaptureAll)
 	if err != nil {
 		return llm.Message{}, err
 	}

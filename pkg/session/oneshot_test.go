@@ -17,6 +17,7 @@ package session
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +46,12 @@ func (s *recordingSandbox) ExecCommand(ctx context.Context, opts tools.ExecComma
 		}
 	}
 
+	if opts.Stdout != nil {
+		if _, err := io.WriteString(opts.Stdout, "Linux fake-test-node 6.6.0 #1 SMP\n"); err != nil {
+			return nil, err
+		}
+		return &tools.ExecCommandResult{}, nil
+	}
 	return &tools.ExecCommandResult{
 		Stdout:   "Linux fake-test-node 6.6.0 #1 SMP\n",
 		Stderr:   "",

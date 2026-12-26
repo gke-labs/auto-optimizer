@@ -61,10 +61,10 @@ func (t *ReadFileTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, e
 	}
 
 	log.Info("reading file in sandbox", "path", t.Path)
-	res, err := sandbox.ExecCommand(ctx, ExecCommandOptions{
+	res, err := ExecBounded(ctx, sandbox, "read", ExecCommandOptions{
 		// The -- separator makes execution more robust e.g. if path is "--help"
 		Command: []string{"cat", "--", t.Path},
-	})
+	}, CaptureStdoutAndError)
 	if err != nil {
 		return llm.Message{}, err
 	}

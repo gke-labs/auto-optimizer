@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
@@ -73,16 +74,18 @@ func (t *WriteFileTool) Run(ctx context.Context, sandbox Sandbox) (llm.Message, 
 	if _, err := sandbox.ExecCommand(ctx, ExecCommandOptions{
 		// The -- separator makes execution more robust e.g. if path is "--help"
 		Command: []string{"mkdir", "-p", "--", dir},
+		Stdout:  io.Discard,
+		Stderr:  io.Discard,
 	}); err != nil {
 		return llm.Message{}, fmt.Errorf("failed to create directory: %w", err)
 	}
 
 	log.Info("writing file in sandbox", "path", p)
-	response, err := sandbox.ExecCommand(ctx, ExecCommandOptions{
+	response, err := ExecBounded(ctx, sandbox, "write", ExecCommandOptions{
 		// We use cat instead of tee, to avoid echoing the file
 		Command: []string{"sh", "-c", "cat > \"$1\"", "--", p},
 		Stdin:   bytes.NewBufferString(t.Content),
-	})
+	}, CaptureOnError)
 	if err != nil {
 		return llm.Message{}, err
 	}
