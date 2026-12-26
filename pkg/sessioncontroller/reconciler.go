@@ -43,7 +43,6 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +57,7 @@ import (
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/llm"
+	aoreconcile "github.com/gke-labs/auto-optimizer/pkg/reconcile"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -70,7 +70,6 @@ const (
 	defaultMaxDepth       = 3
 	defaultPRPollInterval = forge.DefaultPRPollInterval
 	defaultVerifyTimeout  = 10 * time.Minute
-	markDeliveredTimeout  = 10 * time.Second
 	cancelRequeueDelay    = time.Second
 	prEventsBufferSize    = 256
 	llmRetryInitialDelay  = 15 * time.Second
@@ -302,7 +301,7 @@ func (r *Reconciler) sessionMessagePredicate() predicate.Predicate {
 }
 
 // Reconcile drives a Session resource from Pending through Running to a terminal status.
-func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (res reconcile.Result, err error) {
 	var obj herorunv1alpha1.Session
 	if err := r.opts.Client.Get(ctx, req.NamespacedName, &obj); err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -329,45 +328,65 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if ctx.Err() != nil {
 		return reconcile.Result{}, nil
 	}
+
+	op := r.newStatusOp(&obj)
+	flush := true
+	defer func() {
+		if !flush || err != nil || ctx.Err() != nil {
+			return
+		}
+		if _, flushErr := op.Flush(ctx); flushErr != nil {
+			if op.Object().Status.Phase == herorunv1alpha1.SessionPhaseWaiting {
+				r.clearPRWaiters(req.NamespacedName)
+			}
+			res, err = reconcile.Result{}, flushErr
+			return
+		}
+		if cur := op.Object(); cur.Status.Phase.IsTerminal() {
+			res = reconcile.Result{}
+			if termErr := r.handleTerminal(ctx, cur); termErr != nil {
+				err = termErr
+			}
+		}
+	}()
+
 	if obj.Spec.Parent != "" {
 		var parent herorunv1alpha1.Session
 		err := r.opts.Client.Get(ctx, client.ObjectKey{Namespace: obj.Namespace, Name: obj.Spec.Parent}, &parent)
 		if err == nil && parent.Status.Phase.IsTerminal() {
-			if err := r.markCanceled(ctx, &obj); err != nil {
-				return reconcile.Result{}, err
-			}
-			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+			op.Mutate(r.applyCanceled)
+			return reconcile.Result{}, nil
 		} else if err != nil && !k8serrors.IsNotFound(err) {
 			return reconcile.Result{}, err
 		}
 	}
-	if r.deadlinePassed(&obj) {
-		err := r.updateStatus(ctx, &obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
-			st.Phase, st.Outcome, st.Error = herorunv1alpha1.SessionPhaseFailed, herorunv1alpha1.SessionOutcomeDeadlineExceeded, "deadline exceeded"
-			st.WaitingUntil, st.WaitFor, st.FinishedAt = nil, nil, &now
+	if r.deadlinePassed(op.Object()) {
+		op.Mutate(func(s *herorunv1alpha1.Session) {
+			now := metav1.NewTime(r.opts.Clock().UTC())
+			s.Status.Phase, s.Status.Outcome, s.Status.Error = herorunv1alpha1.SessionPhaseFailed, herorunv1alpha1.SessionOutcomeDeadlineExceeded, "deadline exceeded"
+			s.Status.WaitingUntil, s.Status.WaitFor, s.Status.FinishedAt = nil, nil, &now
 		})
-		if err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+		return reconcile.Result{}, nil
 	}
-	if obj.Status.Phase == herorunv1alpha1.SessionPhaseWaiting && obj.Status.WaitFor != nil {
-		resume, res, err := r.checkOrResumeWait(ctx, &obj)
-		if err != nil || !resume {
-			return res, err
+	if cur := op.Object(); cur.Status.Phase == herorunv1alpha1.SessionPhaseWaiting && cur.Status.WaitFor != nil {
+		resume, waitRes, waitErr := r.checkOrResumeWait(ctx, op)
+		if waitErr != nil || !resume {
+			return waitRes, waitErr
 		}
 	}
-	if obj.Status.Phase != herorunv1alpha1.SessionPhaseRunning || obj.Status.StartedAt == nil {
-		if err := r.updateStatus(ctx, &obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
-			st.Phase, st.WaitingUntil, st.WaitFor = herorunv1alpha1.SessionPhaseRunning, nil, nil
-			if st.StartedAt == nil {
-				st.StartedAt = &now
+	if cur := op.Object(); cur.Status.Phase != herorunv1alpha1.SessionPhaseRunning || cur.Status.StartedAt == nil {
+		op.Mutate(func(s *herorunv1alpha1.Session) {
+			s.Status.Phase, s.Status.WaitingUntil, s.Status.WaitFor = herorunv1alpha1.SessionPhaseRunning, nil, nil
+			if s.Status.StartedAt == nil {
+				now := metav1.NewTime(r.opts.Clock().UTC())
+				s.Status.StartedAt = &now
 			}
-		}); err != nil {
+		})
+		if _, err := op.Flush(ctx); err != nil {
 			return reconcile.Result{}, err
 		}
-		if obj.Status.Phase.IsTerminal() {
-			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+		if op.Object().Status.Phase.IsTerminal() {
+			return reconcile.Result{}, nil
 		}
 	}
 
@@ -375,23 +394,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	defer cancelRun()
 	defer r.trackActive(req.NamespacedName, cancelRun)()
 
-	applyTerminal, state, retryDelay := r.runSession(runCtx, &obj)
+	applyTerminal, state, retryDelay := r.runSession(runCtx, op)
 	if ctx.Err() != nil {
 		return reconcile.Result{}, nil
 	}
 	switch state {
 	case runWaiting:
 		r.clearLLMRetry(req.NamespacedName)
-		if obj.Status.Phase.IsTerminal() {
-			return reconcile.Result{}, r.handleTerminal(ctx, &obj)
-		}
-		return r.waitRequeueResult(&obj), nil
+		return r.waitRequeueResult(op.Object()), nil
 	case runRetry, runCanceled:
 		var latest herorunv1alpha1.Session
 		if err := r.opts.Client.Get(ctx, req.NamespacedName, &latest); err != nil {
 			return reconcile.Result{}, client.IgnoreNotFound(err)
 		}
 		if latest.Status.Phase.IsTerminal() {
+			flush = false
 			return reconcile.Result{}, r.handleTerminal(ctx, &latest)
 		}
 		delay := retryDelay
@@ -405,17 +422,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		return reconcile.Result{RequeueAfter: delay}, nil
 	}
-	err := r.updateStatus(ctx, &obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
-		applyTerminal(st)
-		st.WaitingUntil, st.WaitFor, st.FinishedAt = nil, nil, &now
+	op.Mutate(func(s *herorunv1alpha1.Session) {
+		now := metav1.NewTime(r.opts.Clock().UTC())
+		applyTerminal(&s.Status)
+		s.Status.WaitingUntil, s.Status.WaitFor, s.Status.FinishedAt = nil, nil, &now
 	})
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	return reconcile.Result{}, r.handleTerminal(ctx, &obj)
+	return reconcile.Result{}, nil
 }
 
-func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Session) (func(*herorunv1alpha1.SessionStatus), runState, time.Duration) {
+func (r *Reconciler) runSession(ctx context.Context, op *aoreconcile.StatusOp[*herorunv1alpha1.Session]) (func(*herorunv1alpha1.SessionStatus), runState, time.Duration) {
+	obj := op.Object()
 	fail := func(err error) (func(*herorunv1alpha1.SessionStatus), runState, time.Duration) {
 		deadlineExceeded := r.deadlinePassed(obj)
 		if !deadlineExceeded && isCanceled(err) {
@@ -497,7 +513,7 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 				return r.sendMessage(toolCtx, obj, recipient, message)
 			}),
 			ao.NewWaitTool(func(toolCtx context.Context, req ao.WaitRequest) (string, error) {
-				return r.waitForEvent(toolCtx, obj, sess, req)
+				return r.waitForEvent(toolCtx, op, sess, req)
 			}),
 		)
 		if r.opts.ForgeFor != nil {
@@ -565,9 +581,10 @@ func (r *Reconciler) runSession(ctx context.Context, obj *herorunv1alpha1.Sessio
 		if ctx.Err() != nil {
 			return
 		}
-		if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
-			r.recordMetrics(st, sess, model)
-		}); err != nil {
+		op.Mutate(func(s *herorunv1alpha1.Session) {
+			r.recordMetrics(&s.Status, sess, model)
+		})
+		if _, err := op.Flush(ctx); err != nil {
 			scoped.Log(evCtx).V(1).Info("failed to update Session progress status", "session", obj.Name, "error", err)
 		}
 	})
@@ -673,25 +690,15 @@ func (r *Reconciler) markMessageDelivered(ctx context.Context, msg *herorunv1alp
 	// Detach from caller cancellation because the session transcript already holds
 	// the message. Bound the status update so a stalled API server cannot block
 	// shutdown.
-	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markDeliveredTimeout)
-	defer cancel()
-
-	key := client.ObjectKeyFromObject(msg)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current herorunv1alpha1.SessionMessage
-		if err := r.opts.Client.Get(markCtx, key, &current); err != nil {
-			if k8serrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
+	_, err := aoreconcile.UpdateStatusDetached(ctx, r.opts.Client, msg, aoreconcile.DefaultDetachedTimeout, func(current *herorunv1alpha1.SessionMessage) bool {
 		if current.IsDelivered() {
-			return nil
+			return false
 		}
 		now := metav1.NewTime(r.opts.Clock().UTC())
 		current.Status.DeliveredAt = &now
-		return r.opts.Client.Status().Update(markCtx, &current)
+		return true
 	})
+	return client.IgnoreNotFound(err)
 }
 
 func formatSessionMessage(spec herorunv1alpha1.SessionMessageSpec) string {
@@ -1211,7 +1218,8 @@ func buildWaitFor(now time.Time, obj *herorunv1alpha1.Session, req ao.WaitReques
 	return wf, cappedByDeadline, nil
 }
 
-func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Session, sess *session.Session, req ao.WaitRequest) (string, error) {
+func (r *Reconciler) waitForEvent(ctx context.Context, op *aoreconcile.StatusOp[*herorunv1alpha1.Session], sess *session.Session, req ao.WaitRequest) (string, error) {
+	obj := op.Object()
 	if obj.Spec.RunID == "" {
 		return "", errors.New("cannot call wait: session belongs to no run")
 	}
@@ -1238,22 +1246,20 @@ func (r *Reconciler) waitForEvent(ctx context.Context, obj *herorunv1alpha1.Sess
 	}
 	r.registerPRWaiters(obj, wf)
 	r.populateObservedPullRequests(obj, wf)
-	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
-		st.Phase, st.WaitFor = herorunv1alpha1.SessionPhaseWaiting, wf.DeepCopy()
-		st.WaitingUntil = wf.WakeAt.DeepCopy()
-	}); err != nil {
-		r.clearPRWaiters(client.ObjectKeyFromObject(obj))
-		return "", fmt.Errorf("updating Session wait status: %w", err)
-	}
+	op.Mutate(func(s *herorunv1alpha1.Session) {
+		s.Status.Phase, s.Status.WaitFor = herorunv1alpha1.SessionPhaseWaiting, wf.DeepCopy()
+		s.Status.WaitingUntil = wf.WakeAt.DeepCopy()
+	})
 	return "", session.ErrSessionWaiting
 }
 
-func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1.Session) (bool, reconcile.Result, error) {
+func (r *Reconciler) checkOrResumeWait(ctx context.Context, op *aoreconcile.StatusOp[*herorunv1alpha1.Session]) (bool, reconcile.Result, error) {
+	obj := op.Object()
 	msgs, _, err := r.opts.SessionStore.LoadSession(ctx, obj.Name)
 	if err != nil && !errors.Is(err, session.ErrNotFound) {
 		return false, reconcile.Result{}, fmt.Errorf("loading session transcript: %w", err)
 	}
-	wf := obj.Status.WaitFor
+	wf := obj.Status.WaitFor.DeepCopy()
 	r.registerPRWaiters(obj, wf)
 	wakeMsg, ready, err := r.checkWaitEvents(ctx, obj, wf, seenStoppedChildren(msgs))
 	if err != nil {
@@ -1268,15 +1274,14 @@ func (r *Reconciler) checkOrResumeWait(ctx context.Context, obj *herorunv1alpha1
 	}
 	if !ready {
 		if r.populateObservedPullRequests(obj, wf) {
-			if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
-				if st.WaitFor != nil {
-					st.WaitFor.PullRequests = append([]herorunv1alpha1.PullRequestWait(nil), wf.PullRequests...)
+			prs := slices.Clone(wf.PullRequests)
+			op.Mutate(func(s *herorunv1alpha1.Session) {
+				if s.Status.WaitFor != nil {
+					s.Status.WaitFor.PullRequests = slices.Clone(prs)
 				}
-			}); err != nil {
-				return false, reconcile.Result{}, fmt.Errorf("updating observed pull request versions: %w", err)
-			}
+			})
 		}
-		return false, r.waitRequeueResult(obj), nil
+		return false, r.waitRequeueResult(op.Object()), nil
 	}
 	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
 	if callID := pendingWaitToolCallID(msgs); callID != "" {
@@ -1590,11 +1595,16 @@ func (r *Reconciler) clearLLMRetry(key types.NamespacedName) {
 	r.llmRetriesMu.Unlock()
 }
 
+func (r *Reconciler) applyCanceled(s *herorunv1alpha1.Session) {
+	now := metav1.NewTime(r.opts.Clock().UTC())
+	s.Status.Phase, s.Status.Outcome, s.Status.Error = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled, "parent session terminated"
+	s.Status.WaitingUntil, s.Status.WaitFor, s.Status.FinishedAt = nil, nil, &now
+}
+
 func (r *Reconciler) markCanceled(ctx context.Context, obj *herorunv1alpha1.Session) error {
-	if err := r.updateStatus(ctx, obj, func(st *herorunv1alpha1.SessionStatus, now metav1.Time) {
-		st.Phase, st.Outcome, st.Error = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled, "parent session terminated"
-		st.WaitingUntil, st.WaitFor, st.FinishedAt = nil, nil, &now
-	}); err != nil {
+	op := r.newStatusOp(obj)
+	op.Mutate(r.applyCanceled)
+	if _, err := op.Flush(ctx); err != nil {
 		return err
 	}
 	r.clearPRWaiters(client.ObjectKeyFromObject(obj))
@@ -1797,20 +1807,16 @@ func (r *Reconciler) recordMetrics(st *herorunv1alpha1.SessionStatus, sess *sess
 	}
 }
 
-func (r *Reconciler) updateStatus(ctx context.Context, obj *herorunv1alpha1.Session, mutate func(*herorunv1alpha1.SessionStatus, metav1.Time)) error {
-	key := client.ObjectKeyFromObject(obj)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.opts.Client.Get(ctx, key, obj); err != nil {
-			return err
-		}
-		if obj.Status.Phase.IsTerminal() {
-			return nil
-		}
+func (r *Reconciler) newStatusOp(obj *herorunv1alpha1.Session) *aoreconcile.StatusOp[*herorunv1alpha1.Session] {
+	op := aoreconcile.NewStatusOp(r.opts.Client, obj)
+	op.Guard = func(s *herorunv1alpha1.Session) bool {
+		return !s.Status.Phase.IsTerminal()
+	}
+	op.BeforeWrite = func(s *herorunv1alpha1.Session) {
 		now := metav1.NewTime(r.opts.Clock().UTC())
-		mutate(&obj.Status, now)
-		obj.Status.ObservedAt = &now
-		return r.opts.Client.Status().Update(ctx, obj)
-	})
+		s.Status.ObservedAt = &now
+	}
+	return op
 }
 
 func applyOutcome(st *herorunv1alpha1.SessionStatus, turnErr error, prRequest *ao.OpenPullRequestRequest, finishSummary string, deadlineExceeded bool) {

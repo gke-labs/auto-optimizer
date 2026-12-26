@@ -3026,10 +3026,10 @@ func TestReconcile_Wait(t *testing.T) {
 
 		// Empty ObservedVersion + empty pr.Repository falls back to spec.repository and wakes on non-open state.
 		forgeErr = nil
-		if err := env2.reconciler.updateStatus(t.Context(), root2, func(st *herorunv1alpha1.SessionStatus, _ metav1.Time) {
-			st.WaitFor.PullRequests = []herorunv1alpha1.PullRequestWait{{Number: 7}}
-		}); err != nil {
-			t.Fatalf("updateStatus: %v", err)
+		s := env2.getSession(t, root2.Name)
+		s.Status.WaitFor.PullRequests = []herorunv1alpha1.PullRequestWait{{Number: 7}}
+		if err := env2.client.Status().Update(t.Context(), s); err != nil {
+			t.Fatalf("Status().Update: %v", err)
 		}
 		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 7, State: "closed", Merged: true, HeadSHA: "sha-7a"}})
 		if err := poller2.PollOnce(t.Context()); err != nil {
@@ -4422,6 +4422,124 @@ func TestReconcile_ContextSizeTools(t *testing.T) {
 		}
 		if got.PromptTokens != 4000 || got.TotalPromptTokens != 4000 || got.TotalCompletionTokens != 120 {
 			t.Errorf("get_context_size = %+v, want (4000, 4000, 120)", got)
+		}
+	})
+}
+
+func TestReconcile_StatusUpdatesSkippedWhenUnchanged(t *testing.T) {
+	const repoURL = "https://github.com/gke-labs/test-repo"
+
+	t.Run("unchanged waiting reconciles skip Status().Update and keep ObservedAt", func(t *testing.T) {
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 12, State: "open", HeadSHA: "sha-v1"}})
+		poller := forge.NewPRPoller(forge.PRPollerOptions{
+			PollInterval: 30 * time.Second,
+			ForgeFor:     func(string) (forge.Forge, error) { return fakeForge, nil },
+		})
+		sessObj := pendingSession("waitnoop", herorunv1alpha1.SessionSpec{
+			RunID: "run-wait-noop", Repository: repoURL, InitialPrompt: "Wait on PR #12.",
+		})
+		fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+			toolCallReply("call-w-noop", "wait", map[string]any{"timeout": "1h", "pull_requests": []int{12}}),
+		}}
+		env := newTestEnv(t, fakeLLM, []client.Object{sessObj}, func(o *Options) { o.PRPoller = poller })
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessObj.Name}}
+
+		// Enter Waiting with a cold PR cache.
+		if res, err := env.reconciler.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != 30*time.Second {
+			t.Fatalf("initial Reconcile = (%+v, %v), want RequeueAfter=30s", res, err)
+		}
+		writes := len(env.recordedPhases())
+		t0 := env.getSession(t, sessObj.Name).Status.ObservedAt.Time
+
+		// Advancing the clock with no status changes must skip Status().Update and keep ObservedAt.
+		env.now = env.now.Add(10 * time.Second)
+		if res, err := env.reconciler.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != 30*time.Second {
+			t.Fatalf("cold no-op Reconcile = (%+v, %v), want RequeueAfter=30s", res, err)
+		}
+		if got := len(env.recordedPhases()); got != writes {
+			t.Fatalf("writes after cold no-op = %d, want %d", got, writes)
+		}
+		if got := env.getSession(t, sessObj.Name).Status.ObservedAt.Time; !got.Equal(t0) {
+			t.Fatalf("ObservedAt = %v, want unchanged %v", got, t0)
+		}
+
+		// Warming the poller cache populates ObservedVersion in one flush and updates ObservedAt.
+		if err := poller.PollOnce(t.Context()); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		env.now = env.now.Add(10 * time.Second)
+		if res, err := env.reconciler.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != 30*time.Second {
+			t.Fatalf("observed-version Reconcile = (%+v, %v), want RequeueAfter=30s", res, err)
+		}
+		cur := env.getSession(t, sessObj.Name)
+		if got := len(env.recordedPhases()); got != writes+1 || cur.Status.WaitFor.PullRequests[0].ObservedVersion == "" || !cur.Status.ObservedAt.Time.Equal(env.now) {
+			t.Fatalf("after observed-version update: writes=%d want %d, status=%+v", got, writes+1, cur.Status)
+		}
+		t1 := cur.Status.ObservedAt.Time
+
+		// Re-checking with the same PR version and a later clock performs zero writes.
+		env.now = env.now.Add(10 * time.Second)
+		if res, err := env.reconciler.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != 30*time.Second {
+			t.Fatalf("steady no-op Reconcile = (%+v, %v), want RequeueAfter=30s", res, err)
+		}
+		if got := len(env.recordedPhases()); got != writes+1 || !env.getSession(t, sessObj.Name).Status.ObservedAt.Time.Equal(t1) {
+			t.Fatalf("steady no-op wrote status: writes=%d want %d, ObservedAt=%v want %v", got, writes+1, env.getSession(t, sessObj.Name).Status.ObservedAt.Time, t1)
+		}
+	})
+
+	t.Run("deferred flush preserves concurrent terminal status on conflict", func(t *testing.T) {
+		scheme := apiruntime.NewScheme()
+		_ = herorunv1alpha1.AddToScheme(scheme)
+		fakeForge := forge.NewFake()
+		fakeForge.SetPullRequests(repoURL, []forge.PullRequest{{Number: 15, State: "open", HeadSHA: "sha-v1"}})
+		poller := forge.NewPRPoller(forge.PRPollerOptions{
+			PollInterval: 30 * time.Second,
+			ForgeFor:     func(string) (forge.Forge, error) { return fakeForge, nil },
+		})
+		if err := poller.PollRepo(t.Context(), repoURL); err != nil {
+			t.Fatalf("PollRepo: %v", err)
+		}
+		wake := metav1.NewTime(time.Date(2026, 11, 24, 13, 0, 0, 0, time.UTC))
+		sessObj := &herorunv1alpha1.Session{
+			ObjectMeta: metav1.ObjectMeta{Name: "waittermrace", Namespace: "ao-sandboxes"},
+			Spec:       herorunv1alpha1.SessionSpec{RunID: "run-term-race", Repository: repoURL},
+			Status: herorunv1alpha1.SessionStatus{
+				Phase: herorunv1alpha1.SessionPhaseWaiting, WaitingUntil: &wake,
+				WaitFor: &herorunv1alpha1.SessionWaitFor{
+					WakeAt:       &wake,
+					PullRequests: []herorunv1alpha1.PullRequestWait{{Repository: repoURL, Number: 15}},
+				},
+			},
+		}
+		var injected bool
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&herorunv1alpha1.Session{}, &herorunv1alpha1.SessionMessage{}).
+			WithObjects(sessObj).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if !injected {
+						injected = true
+						var live herorunv1alpha1.Session
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &live); err != nil {
+							return err
+						}
+						live.Status.Phase, live.Status.Outcome, live.Status.Error, live.Status.WaitFor = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled, "concurrently canceled", nil
+						if err := c.SubResource(sub).Update(ctx, &live); err != nil {
+							return err
+						}
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			}).Build()
+		env := newTestEnv(t, &scriptedLLM{}, nil, func(o *Options) { o.Client, o.PRPoller = c, poller })
+		env.client = c
+		res, err := env.reconciler.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessObj.Name}})
+		if err != nil || res != (reconcile.Result{}) {
+			t.Fatalf("Reconcile = (%+v, %v), want empty result and nil error", res, err)
+		}
+		if got := env.getSession(t, sessObj.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseCanceled || got.Status.Error != "concurrently canceled" {
+			t.Fatalf("status overwritten: %+v", got.Status)
 		}
 	})
 }
