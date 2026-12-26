@@ -33,12 +33,12 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	herorunv1alpha1 "github.com/gke-labs/auto-optimizer/api/herorun/v1alpha1"
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
+	aoreconcile "github.com/gke-labs/auto-optimizer/pkg/reconcile"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -738,21 +738,17 @@ func (w *runWorkflow) ensureRotationMessage(ctx context.Context, now time.Time, 
 }
 
 func (w *runWorkflow) cancelSession(ctx context.Context, sess *herorunv1alpha1.Session, reason string) error {
-	key := client.ObjectKeyFromObject(sess)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current herorunv1alpha1.Session
-		if err := w.orch.kubeClient.Get(ctx, key, &current); err != nil {
-			return client.IgnoreNotFound(err)
-		}
+	_, err := aoreconcile.UpdateStatus(ctx, w.orch.kubeClient, sess, func(current *herorunv1alpha1.Session) bool {
 		if current.Status.Phase.IsTerminal() {
-			return nil
+			return false
 		}
 		now := metav1.NewTime(w.orch.clock().UTC())
 		current.Status.Phase, current.Status.Outcome = herorunv1alpha1.SessionPhaseCanceled, herorunv1alpha1.SessionOutcomeCanceled
 		current.Status.Error, current.Status.WaitingUntil, current.Status.WaitFor = reason, nil, nil
 		current.Status.FinishedAt, current.Status.ObservedAt = &now, &now
-		return w.orch.kubeClient.Status().Update(ctx, &current)
+		return true
 	})
+	return client.IgnoreNotFound(err)
 }
 
 func (w *runWorkflow) failDeadlineExceeded(now time.Time) workflowResult {
@@ -1076,8 +1072,6 @@ func (w *runWorkflow) openOrReusePR(ctx context.Context, f forge.Forge) (*forge.
 	return opened, false, true, nil
 }
 
-const persistPublishedPRTimeout = 10 * time.Second
-
 // openPullRequestInline runs the harness-enforced verify, commit export, branch
 // push, and PR creation pipeline inline during a session tool call and persists
 // the resulting branch and pull request metadata onto HeroRun status.
@@ -1155,33 +1149,33 @@ func (w *runWorkflow) verifyInline(ctx context.Context, sb *session.Sandbox, pha
 }
 
 func (w *runWorkflow) persistPublishedPR(ctx context.Context, reused bool) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistPublishedPRTimeout)
-	defer cancel()
-
-	hrKey := client.ObjectKeyFromObject(w.hr)
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current herorunv1alpha1.HeroRun
-		if err := w.orch.kubeClient.Get(persistCtx, hrKey, &current); err != nil {
-			return err
+	var changed bool
+	current, err := aoreconcile.UpdateStatusDetached(ctx, w.orch.kubeClient, w.hr, aoreconcile.DefaultDetachedTimeout, func(cur *herorunv1alpha1.HeroRun) bool {
+		beforeBranch, beforeURL := cur.Status.Branch, cur.Status.PullRequestURL
+		beforeTitle, beforeBody := cur.Status.PRTitle, cur.Status.PRBody
+		cur.Status.Branch = w.run.Branch
+		cur.Status.PullRequestURL = w.run.PRURL
+		if !reused || cur.Status.PRTitle == "" {
+			cur.Status.PRTitle = w.run.PRTitle
+			cur.Status.PRBody = w.run.PRBody
 		}
-		current.Status.Branch = w.run.Branch
-		current.Status.PullRequestURL = w.run.PRURL
-		if !reused || current.Status.PRTitle == "" {
-			current.Status.PRTitle = w.run.PRTitle
-			current.Status.PRBody = w.run.PRBody
-		}
-		if err := w.orch.kubeClient.Status().Update(persistCtx, &current); err != nil {
-			return err
-		}
-		updated, convErr := HeroRunToRun(&current)
-		if convErr != nil {
-			scoped.Log(persistCtx).V(2).Info("converting HeroRun for run.json export failed", "run", w.run.ID, "error", convErr)
-		} else if putErr := w.orch.store.PutRun(persistCtx, updated); putErr != nil {
-			scoped.Log(persistCtx).V(2).Info("exporting run.json failed", "run", w.run.ID, "error", putErr)
-		}
-		return nil
-	}); err != nil {
+		changed = cur.Status.Branch != beforeBranch ||
+			cur.Status.PullRequestURL != beforeURL ||
+			cur.Status.PRTitle != beforeTitle ||
+			cur.Status.PRBody != beforeBody
+		return changed
+	})
+	if err != nil {
 		return fmt.Errorf("persisting pull request on HeroRun %s: %w", w.hr.Name, err)
+	}
+	if !changed {
+		return nil
+	}
+	exportCtx := context.WithoutCancel(ctx)
+	if updated, convErr := HeroRunToRun(current); convErr != nil {
+		scoped.Log(exportCtx).V(2).Info("converting HeroRun for run.json export failed", "run", w.run.ID, "error", convErr)
+	} else if putErr := w.orch.store.PutRun(exportCtx, updated); putErr != nil {
+		scoped.Log(exportCtx).V(2).Info("exporting run.json failed", "run", w.run.ID, "error", putErr)
 	}
 	return nil
 }

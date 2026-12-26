@@ -63,7 +63,7 @@ func saveTestHeroRun(t *testing.T, ctx context.Context, orch *Orchestrator, run 
 	if err := orch.kubeClient.Get(ctx, client.ObjectKey{Namespace: orch.namespace(), Name: name}, &hr); err != nil {
 		t.Fatalf("getting HeroRun %s: %v", name, err)
 	}
-	if err := orch.saveHeroRun(ctx, &hr, run); err != nil {
+	if _, err := orch.saveHeroRun(ctx, &hr, run); err != nil {
 		t.Fatalf("saving HeroRun %s: %v", name, err)
 	}
 }

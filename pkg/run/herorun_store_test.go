@@ -19,6 +19,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -303,7 +305,7 @@ func TestScheduler_DeletingRunJSONDoesNotAffectScheduling(t *testing.T) {
 	if err := fakeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: sandboxNameForRun(runID)}, &termHR); err != nil {
 		t.Fatalf("getting HeroRun: %v", err)
 	}
-	if err := orch.saveHeroRun(ctx, &termHR, hrList[0]); err != nil {
+	if _, err := orch.saveHeroRun(ctx, &termHR, hrList[0]); err != nil {
 		t.Fatalf("saveHeroRun: %v", err)
 	}
 
@@ -621,7 +623,7 @@ func TestOrchestrator_ConcurrentHeroRunStatusUpdateCausesConflict(t *testing.T) 
 	}
 	run.SetPhase(state.PhaseWorking, time.Now().UTC())
 
-	saveErr := orch.saveHeroRun(ctx, &loadedHR, run)
+	_, saveErr := orch.saveHeroRun(ctx, &loadedHR, run)
 	if saveErr == nil {
 		t.Fatal("expected saveHeroRun to fail with conflict error on stale HeroRun, got nil")
 	}
@@ -737,5 +739,117 @@ func TestOrchestrator_PrepareRun_SaveConflictRetriesWithSameSandbox(t *testing.T
 	}
 	if sb1.UID != sb2.UID {
 		t.Errorf("expected same sandbox to be reused, got UID %s vs %s", sb1.UID, sb2.UID)
+	}
+}
+
+func TestOrchestrator_UnchangedHeroRunReconcileSkipsStatusUpdate(t *testing.T) {
+	ctx := t.Context()
+	tempDir := t.TempDir()
+	store := state.NewFileStore(tempDir)
+	repo := &state.Repo{
+		URL:           "https://github.com/gke-labs/test-repo",
+		Host:          "github.com",
+		Owner:         "gke-labs",
+		Name:          "test-repo",
+		DefaultBranch: "main",
+	}
+	if err := store.PutRepo(ctx, repo); err != nil {
+		t.Fatalf("PutRepo: %v", err)
+	}
+
+	harness, agentsCS, _ := setupTestHarness(t, &mockProcessServer{exitCode: 0, stdout: "ok\n"})
+	scheme, err := NewScheme()
+	if err != nil {
+		t.Fatalf("NewScheme: %v", err)
+	}
+
+	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	readyDeadline := metav1.NewTime(now.Add(5 * time.Minute))
+	runID := "20261030T120000Z-unchanged"
+	hrName := sandboxNameForRun(runID)
+	hr := &herorunv1alpha1.HeroRun{
+		ObjectMeta: metav1.ObjectMeta{Name: hrName, Namespace: harness.Namespace(), UID: types.UID("uid-" + runID)},
+		Spec:       herorunv1alpha1.HeroRunSpec{RunID: runID, Repository: repo.URL, Goal: "optimize-latency", BaseCommit: "commit-base123"},
+		Status: herorunv1alpha1.HeroRunStatus{
+			Phase:           string(state.PhasePreparing),
+			SandboxName:     hrName,
+			ReadyDeadline:   &readyDeadline,
+			PhaseTimestamps: map[string]metav1.Time{string(state.PhasePreparing): metav1.NewTime(now)},
+		},
+	}
+	if _, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).Create(ctx, &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: hrName, Namespace: harness.Namespace()},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Create sandbox: %v", err)
+	}
+
+	var statusWrites atomic.Int32
+	fakeClient := newTestFakeClientBuilder(scheme).WithObjects(hr).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusWrites.Add(1)
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	}).Build()
+
+	orch := newTestOrchestrator(t, OrchestratorOptions{
+		Store:      store,
+		Harness:    harness,
+		Clock:      func() time.Time { return now },
+		KubeClient: fakeClient,
+	})
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: harness.Namespace(), Name: hrName}}
+	runJSONPath := filepath.Join(tempDir, "repos", repo.Host, repo.Owner, repo.Name, "runs", runID, "run.json")
+
+	// Preparing with a not-ready Sandbox leaves HeroRun status unchanged.
+	res, err := orch.Reconcile(ctx, req)
+	if err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("Reconcile preparing (not ready): res=%+v err=%v", res, err)
+	}
+	if got := statusWrites.Load(); got != 0 {
+		t.Fatalf("unchanged Preparing reconcile performed %d Status().Update calls, want 0", got)
+	}
+	if _, err := os.Stat(runJSONPath); !os.IsNotExist(err) {
+		t.Fatalf("unchanged Preparing reconcile should skip run.json export, stat err=%v", err)
+	}
+
+	// Mark Sandbox Ready so Preparing -> Working writes status and exports run.json.
+	sb, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).Get(ctx, hrName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get sandbox: %v", err)
+	}
+	sb.Status.Conditions = []metav1.Condition{{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionTrue}}
+	if _, err := agentsCS.AgentsV1beta1().Sandboxes(harness.Namespace()).UpdateStatus(ctx, sb, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("UpdateStatus sandbox: %v", err)
+	}
+	if _, err := orch.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile Preparing -> Working: %v", err)
+	}
+	if got := statusWrites.Load(); got != 1 {
+		t.Fatalf("Preparing -> Working performed %d Status().Update calls, want 1", got)
+	}
+	if _, err := os.Stat(runJSONPath); err != nil {
+		t.Fatalf("expected run.json after status change, stat err=%v", err)
+	}
+
+	// First Working reconcile creates the root Session and records SessionID.
+	if _, err := orch.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile Working (create Session): %v", err)
+	}
+	if got := statusWrites.Load(); got != 2 {
+		t.Fatalf("Working session creation performed %d total Status().Update calls, want 2", got)
+	}
+
+	// Subsequent Working reconcile while Session is active leaves status unchanged.
+	if err := os.Remove(runJSONPath); err != nil {
+		t.Fatalf("Remove run.json: %v", err)
+	}
+	if _, err := orch.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile Working (unchanged): %v", err)
+	}
+	if got := statusWrites.Load(); got != 2 {
+		t.Fatalf("unchanged Working reconcile performed extra Status().Update calls: got %d, want 2", got)
+	}
+	if _, err := os.Stat(runJSONPath); !os.IsNotExist(err) {
+		t.Fatalf("unchanged Working reconcile should skip run.json export, stat err=%v", err)
 	}
 }

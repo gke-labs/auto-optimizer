@@ -53,6 +53,7 @@ import (
 	"github.com/gke-labs/auto-optimizer/pkg/forge"
 	"github.com/gke-labs/auto-optimizer/pkg/options"
 	"github.com/gke-labs/auto-optimizer/pkg/portal"
+	aoreconcile "github.com/gke-labs/auto-optimizer/pkg/reconcile"
 	"github.com/gke-labs/auto-optimizer/pkg/scoped"
 	"github.com/gke-labs/auto-optimizer/pkg/session"
 	"github.com/gke-labs/auto-optimizer/pkg/state"
@@ -1230,25 +1231,36 @@ func (o *Orchestrator) namespace() string {
 	return o.harness.Namespace()
 }
 
-// saveHeroRun writes the run status to the HeroRun custom resource in kube-apiserver,
-// updating the object held by the reconciler directly so that concurrent changes result
-// in an API conflict error and a clean retry.
-func (o *Orchestrator) saveHeroRun(ctx context.Context, hr *herorunv1alpha1.HeroRun, run *state.Run) error {
-	hr.Status = HeroRunFromRun(run).Status
-	if err := o.kubeClient.Status().Update(ctx, hr); err != nil {
-		return fmt.Errorf("updating HeroRun %s status: %w", hr.Name, err)
+// saveHeroRun writes the run status to the HeroRun custom resource in kube-apiserver.
+// It skips the API update when status is unchanged, fails on conflict when the
+// HeroRun is stale, and reports whether it wrote an update.
+func (o *Orchestrator) saveHeroRun(ctx context.Context, hr *herorunv1alpha1.HeroRun, run *state.Run) (bool, error) {
+	op := aoreconcile.NewStatusOp(o.kubeClient, hr)
+	op.NoConflictRetry = true
+	op.Mutate(func(cur *herorunv1alpha1.HeroRun) {
+		cur.Status = HeroRunFromRun(run).Status
+	})
+	updated, err := op.Flush(ctx)
+	if err != nil {
+		return false, fmt.Errorf("updating HeroRun %s status: %w", hr.Name, err)
 	}
-	return nil
+	if updated {
+		*hr = *op.Object()
+	}
+	return updated, nil
 }
 
-// putRun writes a run record to the HeroRun custom resource in kube-apiserver
-// and exports a snapshot to run.json on disk for human inspection.
+// putRun writes a run record to the HeroRun custom resource in kube-apiserver.
+// When status changes, it also exports a snapshot to run.json on disk for human inspection.
 func (o *Orchestrator) putRun(ctx context.Context, repo *state.Repo, run *state.Run, hr *herorunv1alpha1.HeroRun, prev state.RunPhase) error {
-	if err := o.saveHeroRun(ctx, hr, run); err != nil {
+	updated, err := o.saveHeroRun(ctx, hr, run)
+	if err != nil {
 		return err
 	}
-	if err := o.store.PutRun(ctx, run); err != nil {
-		scoped.Log(ctx).V(2).Info("exporting run.json failed", "run", run.ID, "error", err)
+	if updated {
+		if err := o.store.PutRun(ctx, run); err != nil {
+			scoped.Log(ctx).V(2).Info("exporting run.json failed", "run", run.ID, "error", err)
+		}
 	}
 	if run != nil && run.Phase.IsTerminal() {
 		o.deleteRunIndex(sandboxNameForRun(run.ID))

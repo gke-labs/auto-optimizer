@@ -4312,7 +4312,7 @@ func TestOrchestrator_FinishedRunHasNoIndexEntry(t *testing.T) {
 	_ = fakeClient.Create(ctx, hr)
 	var hrObj herorunv1alpha1.HeroRun
 	_ = fakeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: hrName}, &hrObj)
-	_ = orch.saveHeroRun(ctx, &hrObj, run)
+	_, _ = orch.saveHeroRun(ctx, &hrObj, run)
 	now := time.Now().UTC()
 	run.SetPhase(state.PhaseNoImprovement, now)
 	_ = orch.saveTerminalRun(ctx, repo, run, &hrObj, state.PhaseWorking, now, runEnd{Phase: state.PhaseNoImprovement, Kind: "finished"})
@@ -8931,7 +8931,7 @@ func TestOrchestrator_PostMessage_Validation(t *testing.T) {
 	if err := orch.kubeClient.Get(ctx, client.ObjectKey{Namespace: harness.Namespace(), Name: sandboxNameForRun(runID)}, &hr); err != nil {
 		t.Fatalf("getting HeroRun: %v", err)
 	}
-	if err := orch.saveHeroRun(ctx, &hr, run); err != nil {
+	if _, err := orch.saveHeroRun(ctx, &hr, run); err != nil {
 		t.Fatalf("saveHeroRun: %v", err)
 	}
 	if err := orch.PostMessage(ctx, repo.Key(), runID, "hello"); !errors.Is(err, ErrRunNotWorking) {
