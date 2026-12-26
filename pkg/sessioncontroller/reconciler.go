@@ -31,6 +31,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1118,24 +1119,40 @@ func (r *Reconciler) getHeroRunForSession(ctx context.Context, obj *herorunv1alp
 	return &hr, nil
 }
 
-// resolveUpdateBaseCommit computes the merge-base against the control-plane-known
-// remote tip of prBase, falling back to the HeroRun's BaseCommit. It never trusts
-// mutable sandbox-local refs such as main or origin/<prBase>.
+var validCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+
+// resolveUpdateBaseCommit computes the merge-base against the remote tip of
+// prBase known to the control plane, falling back to runBase when lookup or
+// validation fails. It ignores mutable sandbox refs such as main,
+// origin/<prBase>, and refs/replace/.
 func resolveUpdateBaseCommit(ctx context.Context, sb tools.Sandbox, f forge.Forge, repoURL, prBase, runBase string) string {
-	if prBase != "" {
-		refs, err := f.ListRefs(ctx, repoURL)
-		if err != nil {
-			scoped.Log(ctx).V(2).Info("listing remote refs failed; falling back to run base commit", "repo", repoURL, "error", err)
-		} else if sha := refs["refs/heads/"+prBase]; sha != "" {
-			res, err := session.NewGit(sb, "/workspace/repo").Run(ctx, "merge-base", sha, "HEAD")
-			if err != nil {
-				scoped.Log(ctx).V(2).Info("git merge-base against remote base failed; falling back to run base commit", "ref", sha, "error", err)
-			} else if mb := strings.TrimSpace(res.Stdout); mb != "" {
-				return mb
-			}
-		}
+	if prBase == "" {
+		return runBase
 	}
-	return runBase
+	refs, err := f.ListRefs(ctx, repoURL)
+	if err != nil {
+		scoped.Log(ctx).V(2).Info("listing remote refs failed; falling back to run base commit", "repo", repoURL, "error", err)
+		return runBase
+	}
+	sha := refs["refs/heads/"+prBase]
+	if sha == "" {
+		return runBase
+	}
+	if !validCommitSHA.MatchString(sha) {
+		scoped.Log(ctx).V(2).Info("ignoring invalid remote base commit SHA, falling back to run base commit", "base", prBase, "ref", sha)
+		return runBase
+	}
+	res, err := session.NewGit(sb, "/workspace/repo").Run(ctx, "--no-replace-objects", "merge-base", sha, "HEAD")
+	if err != nil {
+		scoped.Log(ctx).V(2).Info("git merge-base against remote base failed; falling back to run base commit", "ref", sha, "error", err)
+		return runBase
+	}
+	mb := strings.TrimSpace(res.Stdout)
+	if !validCommitSHA.MatchString(mb) {
+		scoped.Log(ctx).V(2).Info("ignoring invalid merge-base commit SHA from sandbox, falling back to run base commit", "ref", sha, "output", mb)
+		return runBase
+	}
+	return mb
 }
 
 func (r *Reconciler) appendRunEvent(ctx context.Context, obj *herorunv1alpha1.Session, kind, message string, data any) {
