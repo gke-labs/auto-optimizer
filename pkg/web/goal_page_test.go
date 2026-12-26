@@ -109,7 +109,9 @@ func TestGoalDetailPage(t *testing.T) {
 		"Cut p99 latency by 10%.",
 		"/runs/" + newerID, "/runs/" + olderID,
 		"2026-10-28 12:00:05 UTC", "2026-10-27 10:00:00 UTC",
-		"newbase456", "https://github.com/gke-labs/auto-optimizer/pull/42", "/sessions/sess-latency-2",
+		"newbase456",
+		`<a href="https://github.com/gke-labs/auto-optimizer/pull/42" target="_blank" rel="noopener noreferrer">PR</a>`,
+		"/sessions/sess-latency-2",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("goal page missing %q", want)
