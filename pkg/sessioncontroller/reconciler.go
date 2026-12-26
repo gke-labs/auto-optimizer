@@ -629,9 +629,15 @@ func (r *Reconciler) deliverPendingMessages(ctx context.Context, obj *herorunv1a
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		text := formatSessionMessage(pending[i].Spec)
-		if err := sess.AddMessages(ctx, llm.Message{Role: "user", Content: &text}); err != nil {
-			return fmt.Errorf("adding pending message %s to session: %w", pending[i].Name, err)
+		if !sess.HasSessionMessage(pending[i].Name) {
+			text := formatSessionMessage(pending[i].Spec)
+			if err := sess.AddMessages(ctx, llm.Message{
+				Role:             "user",
+				Content:          &text,
+				SessionMessageID: pending[i].Name,
+			}); err != nil {
+				return fmt.Errorf("adding pending message %s to session: %w", pending[i].Name, err)
+			}
 		}
 		if err := r.markMessageDelivered(ctx, &pending[i]); err != nil {
 			scoped.Log(ctx).Error(err, "failed to mark persisted session message delivered", "session", obj.Name, "message", pending[i].Name)

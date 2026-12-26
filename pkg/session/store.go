@@ -162,6 +162,13 @@ type FileStore struct {
 	basedir string
 }
 
+// storedMessage wraps llm.Message for JSONL transcript persistence with
+// internal metadata that is omitted from LLM API requests.
+type storedMessage struct {
+	llm.Message
+	SessionMessageID string `json:"session_message_id,omitempty"`
+}
+
 var _ Store = &FileStore{}
 
 // NewFileStore returns a [FileStore] rooted at dir.
@@ -275,7 +282,7 @@ func (s *FileStore) LoadSession(ctx context.Context, sessionID string) ([]llm.Me
 	p := s.messagesPath(sessionID)
 	log.V(2).Info("loading session", "path", p)
 
-	messages, err := jsonl.Read[llm.Message](ctx, p)
+	stored, err := jsonl.Read[storedMessage](ctx, p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if metadata != nil {
@@ -284,6 +291,15 @@ func (s *FileStore) LoadSession(ctx context.Context, sessionID string) ([]llm.Me
 			return nil, nil, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
 		}
 		return nil, nil, fmt.Errorf("failed to decode message from session file: %w", err)
+	}
+
+	var messages []llm.Message
+	if len(stored) > 0 {
+		messages = make([]llm.Message, len(stored))
+		for i := range stored {
+			stored[i].Message.SessionMessageID = stored[i].SessionMessageID
+			messages[i] = stored[i].Message
+		}
 	}
 
 	if metadata == nil {
@@ -320,7 +336,11 @@ func (s *FileStore) AppendMessages(ctx context.Context, sessionID string, messag
 	b.WriteByte('\n')
 	enc := json.NewEncoder(&b)
 	for _, msg := range messages {
-		if err := enc.Encode(msg); err != nil {
+		rec := storedMessage{
+			Message:          msg,
+			SessionMessageID: msg.SessionMessageID,
+		}
+		if err := enc.Encode(rec); err != nil {
 			return fmt.Errorf("failed to marshal message to json: %w", err)
 		}
 
@@ -414,7 +434,7 @@ func (s *FileStore) CountMessages(ctx context.Context, sessionID string) (int, e
 		return 0, err
 	}
 	p := s.messagesPath(sessionID)
-	msgs, err := jsonl.Read[llm.Message](ctx, p)
+	msgs, err := jsonl.Read[storedMessage](ctx, p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil

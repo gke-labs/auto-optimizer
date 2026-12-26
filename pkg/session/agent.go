@@ -343,6 +343,22 @@ func (s *Session) Messages() []llm.Message {
 	return slices.Clone(s.messages)
 }
 
+// HasSessionMessage reports whether the session transcript already contains a
+// message with the given SessionMessage identifier.
+func (s *Session) HasSessionMessage(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.messagesMu.RLock()
+	defer s.messagesMu.RUnlock()
+	for i := range s.messages {
+		if s.messages[i].SessionMessageID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // TokenUsage returns the LLM token counts observed for the session.
 func (s *Session) TokenUsage() TokenUsage {
 	s.usageMu.RLock()

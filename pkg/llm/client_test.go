@@ -807,6 +807,38 @@ func TestCreateChatCompletion_TokenUsage(t *testing.T) {
 	}
 }
 
+func TestCreateChatCompletion_OmitsSessionMessageID(t *testing.T) {
+	var rawBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		rawBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL, "test-key", WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = c.CreateChatCompletion(t.Context(), ChatCompletionRequest{
+		Model: "m",
+		Messages: []Message{
+			{Role: "user", Content: strPtr("hello"), SessionMessageID: "smsg-secret-id"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateChatCompletion: %v", err)
+	}
+	if strings.Contains(rawBody, "smsg-secret-id") || strings.Contains(rawBody, "session_message_id") || strings.Contains(rawBody, "SessionMessageID") {
+		t.Errorf("request body leaked SessionMessageID: %s", rawBody)
+	}
+}
+
 func strPtr(s string) *string {
 	return &s
 }

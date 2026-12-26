@@ -244,6 +244,10 @@ type Message struct {
 	// ExtraContent preserves provider-specific extension fields across
 	// message round-trips.
 	ExtraContent any `json:"extra_content,omitempty"`
+
+	// SessionMessageID identifies the originating SessionMessage for
+	// transcript deduplication. It is omitted from LLM API JSON requests.
+	SessionMessageID string `json:"-"`
 }
 
 // Tool declares a callable tool in a [ChatCompletionRequest].

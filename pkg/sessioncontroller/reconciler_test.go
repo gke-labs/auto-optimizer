@@ -2080,6 +2080,116 @@ func TestReconcile_MessageSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestReconcile_MessageDeliveryCrashRecovery(t *testing.T) {
+	const runID = "run-crash-dedup"
+	t0 := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	store := session.NewFileStore(t.TempDir())
+
+	sessObj := pendingSession("sesscrash", herorunv1alpha1.SessionSpec{RunID: runID, InitialPrompt: "Start."})
+	sessObj.Status.Phase = herorunv1alpha1.SessionPhaseRunning
+	started := metav1.NewTime(t0)
+	sessObj.Status.StartedAt = &started
+
+	msg1 := newSessionMessage("msg-1", t0.Add(time.Second), herorunv1alpha1.SessionMessageSpec{SessionName: sessObj.Name, RunID: runID, Text: "first message"})
+	msg2 := newSessionMessage("msg-2", t0.Add(2*time.Second), herorunv1alpha1.SessionMessageSpec{SessionName: sessObj.Name, RunID: runID, Text: "second message"})
+
+	sysPrompt, initPrompt, turn1Reply := "default system prompt", "Start.", "Initial reply."
+	if err := store.NewSession(t.Context(), sessObj.Name, session.Metadata{RunID: runID, CreatedAt: t0}); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if err := store.AppendMessages(t.Context(), sessObj.Name,
+		llm.Message{Role: "system", Content: &sysPrompt},
+		llm.Message{Role: "user", Content: &initPrompt},
+		llm.Message{Role: "assistant", Content: &turn1Reply},
+	); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	scheme := apiruntime.NewScheme()
+	if err := herorunv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme: %v", err)
+	}
+	failStatus := true
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&herorunv1alpha1.Session{}, &herorunv1alpha1.SessionMessage{}).
+		WithObjects(sessObj, msg1, msg2).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if failStatus {
+					if _, ok := obj.(*herorunv1alpha1.SessionMessage); ok {
+						return errors.New("apiserver unavailable")
+					}
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	var seenUsers []string
+	fakeLLM := &scriptedLLM{handlers: []func(context.Context, llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error){
+		func(ctx context.Context, req llm.ChatCompletionRequest) (*llm.ChatCompletionResponse, error) {
+			for _, m := range req.Messages {
+				if m.Role == "user" && m.Content != nil {
+					seenUsers = append(seenUsers, *m.Content)
+				}
+			}
+			return textReply("Handled.")(ctx, req)
+		},
+	}}
+	env := newTestEnv(t, fakeLLM, nil, func(o *Options) {
+		o.Client = kubeClient
+		o.SessionStore = store
+	})
+	env.client = kubeClient
+
+	// Simulate failure right after msg-1 is persisted to the transcript.
+	h, err := env.reconciler.opts.HarnessFactory("basic")
+	if err != nil {
+		t.Fatalf("HarnessFactory: %v", err)
+	}
+	loaded, err := h.LoadSession(t.Context(), store, sessObj.Name)
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if err := env.reconciler.deliverPendingMessages(t.Context(), sessObj, loaded); err == nil {
+		t.Fatal("deliverPendingMessages succeeded despite status update failure, want error")
+	}
+	if env.getSessionMessage(t, "msg-1").IsDelivered() {
+		t.Fatal("msg-1 should still have DeliveredAt unset before recovery")
+	}
+
+	// Reconcile again so the session reloads from disk without duplicating msg-1.
+	failStatus = false
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ao-sandboxes", Name: sessObj.Name}}
+	if _, err := env.reconciler.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile after crash: %v", err)
+	}
+	if want := []string{"Start.", "first message", "second message"}; !slices.Equal(seenUsers, want) {
+		t.Errorf("LLM saw user messages = %q, want %q", seenUsers, want)
+	}
+	for _, name := range []string{"msg-1", "msg-2"} {
+		if !env.getSessionMessage(t, name).IsDelivered() {
+			t.Errorf("%s was not marked delivered after recovery", name)
+		}
+	}
+	if got := env.getSession(t, sessObj.Name); got.Status.Phase != herorunv1alpha1.SessionPhaseSucceeded || got.Status.Outcome != herorunv1alpha1.SessionOutcomeCompleted {
+		t.Fatalf("final status = %+v, want Succeeded/Completed", got.Status)
+	}
+	persisted, _, err := store.LoadSession(t.Context(), sessObj.Name)
+	if err != nil {
+		t.Fatalf("LoadSession after recovery: %v", err)
+	}
+	var gotIDs []string
+	for _, m := range persisted {
+		if m.SessionMessageID != "" {
+			gotIDs = append(gotIDs, m.SessionMessageID)
+		}
+	}
+	if !slices.Equal(gotIDs, []string{"msg-1", "msg-2"}) {
+		t.Errorf("persisted SessionMessageIDs = %q, want [msg-1 msg-2]", gotIDs)
+	}
+}
+
 func TestReconcile_SendMessage(t *testing.T) {
 	t.Run("send_message tool creates owned and labeled SessionMessage delivered to peer", func(t *testing.T) {
 		const runID = "run-sendmsg"

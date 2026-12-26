@@ -688,3 +688,49 @@ func TestListRunSessions(t *testing.T) {
 		t.Errorf("got %d sessions, want 0", len(unknown))
 	}
 }
+
+func TestFileStoreSessionMessageID(t *testing.T) {
+	ctx := t.Context()
+	store := NewFileStore(t.TempDir())
+	sessionID := "sessmsgid"
+
+	// Seed a legacy transcript written without session_message_id.
+	if err := store.ensureDir(sessionID); err != nil {
+		t.Fatalf("ensureDir: %v", err)
+	}
+	legacyLine := `{"role":"user","content":"legacy prompt"}` + "\n"
+	if err := os.WriteFile(store.messagesPath(sessionID), []byte(legacyLine), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	reply := "ack"
+	delivered := "delivered note"
+	if err := store.AppendMessages(ctx, sessionID,
+		llm.Message{Role: "assistant", Content: &reply},
+		llm.Message{Role: "user", Content: &delivered, SessionMessageID: "msg-42"},
+	); err != nil {
+		t.Fatalf("AppendMessages: %v", err)
+	}
+
+	raw, err := os.ReadFile(store.messagesPath(sessionID))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(raw), `"session_message_id":"msg-42"`) || strings.Count(string(raw), `"session_message_id"`) != 1 {
+		t.Errorf("unexpected session_message_id encoding in transcript: %s", string(raw))
+	}
+
+	got, _, err := store.LoadSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	legacyPrompt := "legacy prompt"
+	want := []llm.Message{
+		{Role: "user", Content: &legacyPrompt},
+		{Role: "assistant", Content: &reply},
+		{Role: "user", Content: &delivered, SessionMessageID: "msg-42"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("LoadSession mismatch (-want +got):\n%s", diff)
+	}
+}
